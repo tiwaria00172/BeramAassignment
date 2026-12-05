@@ -1,0 +1,63 @@
+"""SQLAlchemy ORM models for road damage reports and segmentation detections."""
+
+from datetime import datetime, timezone
+
+from sqlalchemy import DateTime, Float, ForeignKey, Integer, String, Text
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from backend.database import Base
+
+
+def _utc_now() -> datetime:
+    """Return timezone-aware UTC timestamp."""
+    return datetime.now(timezone.utc)
+
+
+class DamageReport(Base):
+    """Persisted road damage inspection report with GPS coordinates and media paths."""
+
+    __tablename__ = "reports"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utc_now, nullable=False, index=True
+    )
+    latitude: Mapped[float | None] = mapped_column(Float, nullable=True, index=True)
+    longitude: Mapped[float | None] = mapped_column(Float, nullable=True, index=True)
+    location_source: Mapped[str] = mapped_column(String(32), default="none", nullable=False)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    confidence_threshold: Mapped[float] = mapped_column(Float, nullable=False)
+    image_width: Mapped[int] = mapped_column(Integer, nullable=False)
+    image_height: Mapped[int] = mapped_column(Integer, nullable=False)
+    original_image_filename: Mapped[str] = mapped_column(String(255), nullable=False)
+    annotated_image_filename: Mapped[str] = mapped_column(String(255), nullable=False)
+    total_detections: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    pothole_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    crack_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+
+    detections: Mapped[list["Detection"]] = relationship(
+        "Detection",
+        back_populates="report",
+        cascade="all, delete-orphan",
+        order_by="Detection.id",
+    )
+
+
+class Detection(Base):
+    """Individual segmentation instance detected within a DamageReport."""
+
+    __tablename__ = "detections"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    report_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("reports.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    class_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    class_name: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    confidence: Mapped[float] = mapped_column(Float, nullable=False)
+    bbox_json: Mapped[str] = mapped_column(Text, nullable=False)
+    mask_polygon_json: Mapped[str] = mapped_column(Text, nullable=False)
+    mask_area_px: Mapped[float] = mapped_column(Float, nullable=False)
+    mask_coverage_pct: Mapped[float] = mapped_column(Float, nullable=False)
+
+    report: Mapped["DamageReport"] = relationship("DamageReport", back_populates="detections")

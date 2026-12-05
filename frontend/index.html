@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>BeRAM Road Damage Detection System</title>
+  <link
+    rel="stylesheet"
+    href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+    crossorigin=""
+  />
+  <link rel="stylesheet" href="/css/styles.css" />
+</head>
+<body>
+  <header class="app-header">
+    <div class="header-inner">
+      <div class="brand">
+        <div class="brand-badge">BR</div>
+        <div>
+          <h1>BeRAM</h1>
+          <p class="brand-subtitle">YOLOv8 Road Damage Segmentation</p>
+        </div>
+      </div>
+
+      <div class="header-status">
+        <span id="healthBadge" class="status-pill status-loading">Checking model...</span>
+        <span class="metric-pill" title="Evaluated on independent test set">Mask mAP@50: 69.49%</span>
+      </div>
+    </div>
+
+    <nav class="tab-nav" aria-label="Primary navigation">
+      <button type="button" class="tab-btn active" data-tab="inspect">Inspect &amp; Report</button>
+      <button type="button" class="tab-btn" data-tab="dashboard">Dashboard &amp; Map</button>
+    </nav>
+  </header>
+
+  <main class="main-container">
+    <!-- TAB 1: LIVE CAMERA, SEGMENTATION & REPORT SUBMISSION -->
+    <section id="tab-inspect" class="tab-panel active">
+      <div class="inspect-grid">
+        <!-- Camera / Upload Card -->
+        <article class="card">
+          <div class="card-header">
+            <h2>1. Capture Road Image</h2>
+            <span id="cameraStatus" class="helper-pill">Camera idle</span>
+          </div>
+
+          <div class="viewport-box">
+            <video id="cameraVideo" class="media-frame hidden" autoplay playsinline muted></video>
+            <img id="capturedPreview" class="media-frame hidden" alt="Captured road surface" />
+            <div id="cameraPlaceholder" class="placeholder-box">
+              <p>Start the rear camera for live inspection, or upload/take a road photo.</p>
+              <p class="muted-note">
+                Note: Mobile browsers require HTTPS (or localhost) for live WebRTC camera streaming. File capture works everywhere.
+              </p>
+            </div>
+            <canvas id="captureCanvas" class="hidden"></canvas>
+          </div>
+
+          <div class="button-row">
+            <button type="button" id="startCameraBtn" class="btn btn-primary">Start Camera</button>
+            <button type="button" id="captureBtn" class="btn btn-accent" disabled>Capture &amp; Analyze</button>
+            <button type="button" id="stopCameraBtn" class="btn btn-secondary hidden">Stop Camera</button>
+            <label class="btn btn-outline file-label" for="fileInput">
+              Upload / Phone Photo
+              <input id="fileInput" type="file" accept="image/*" capture="environment" class="hidden" />
+            </label>
+          </div>
+
+          <div class="threshold-row">
+            <label for="confSlider">
+              Confidence threshold: <strong id="confValue">0.25</strong>
+            </label>
+            <input id="confSlider" type="range" min="0.15" max="0.85" step="0.05" value="0.25" />
+            <button type="button" id="reanalyzeBtn" class="btn btn-small btn-secondary" disabled>
+              Re-run Segmentation
+            </button>
+          </div>
+        </article>
+
+        <!-- Segmentation Output Card -->
+        <article class="card">
+          <div class="card-header">
+            <h2>2. Segmentation Results</h2>
+            <div class="view-toggle" role="group" aria-label="Image view mode">
+              <button type="button" id="viewSegmentedBtn" class="toggle-btn active" disabled>Mask Overlay</button>
+              <button type="button" id="viewOriginalBtn" class="toggle-btn" disabled>Original</button>
+            </div>
+          </div>
+
+          <div class="viewport-box">
+            <img id="resultImage" class="media-frame hidden" alt="Segmentation mask overlay" />
+            <div id="resultPlaceholder" class="placeholder-box">
+              <p>Capture or upload an image to view YOLOv8 segmentation masks.</p>
+            </div>
+          </div>
+
+          <div id="predictionSummary" class="summary-strip hidden">
+            <span class="badge badge-pothole">Potholes: <strong id="predPotholeCount">0</strong></span>
+            <span class="badge badge-crack">Cracks: <strong id="predCrackCount">0</strong></span>
+            <span class="badge badge-neutral">Time: <strong id="predTimeMs">-</strong></span>
+          </div>
+
+          <div id="detectionList" class="detection-list"></div>
+        </article>
+      </div>
+
+      <!-- GPS & Report Submission Card -->
+      <article class="card report-submit-card">
+        <div class="card-header">
+          <h2>3. GPS Location &amp; Submit Report</h2>
+          <span id="gpsStatus" class="helper-pill">Location not captured</span>
+        </div>
+
+        <div class="gps-grid">
+          <div class="gps-actions">
+            <button type="button" id="getGpsBtn" class="btn btn-primary">Use Browser GPS</button>
+            <span id="gpsAccuracy" class="muted-note">Request geolocation permission to attach coordinates.</span>
+          </div>
+
+          <div class="coord-inputs">
+            <div class="field-group">
+              <label for="latInput">Latitude</label>
+              <input id="latInput" type="number" step="any" min="-90" max="90" placeholder="e.g. 12.9716" />
+            </div>
+            <div class="field-group">
+              <label for="lngInput">Longitude</label>
+              <input id="lngInput" type="number" step="any" min="-180" max="180" placeholder="e.g. 77.5946" />
+            </div>
+          </div>
+
+          <div class="field-group">
+            <label for="notesInput">Inspection Notes (optional)</label>
+            <textarea id="notesInput" rows="2" maxlength="500" placeholder="Road lane, severity observation, landmark..."></textarea>
+          </div>
+        </div>
+
+        <div class="submit-footer">
+          <p id="submitFeedback" class="feedback-text" aria-live="polite"></p>
+          <button type="button" id="submitReportBtn" class="btn btn-accent btn-large" disabled>
+            Submit Road Damage Report
+          </button>
+        </div>
+      </article>
+    </section>
+
+    <!-- TAB 2: DASHBOARD & INTERACTIVE MAP -->
+    <section id="tab-dashboard" class="tab-panel">
+      <div class="kpi-grid">
+        <div class="kpi-card">
+          <span class="kpi-label">Total Reports</span>
+          <strong id="kpiTotalReports" class="kpi-value">0</strong>
+        </div>
+        <div class="kpi-card kpi-pothole">
+          <span class="kpi-label">Potholes Detected</span>
+          <strong id="kpiPotholes" class="kpi-value">0</strong>
+        </div>
+        <div class="kpi-card kpi-crack">
+          <span class="kpi-label">Cracks Detected</span>
+          <strong id="kpiCracks" class="kpi-value">0</strong>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">Geotagged Reports</span>
+          <strong id="kpiGeotagged" class="kpi-value">0</strong>
+        </div>
+      </div>
+
+      <article class="card">
+        <div class="filter-bar">
+          <div class="filter-chips" role="group" aria-label="Filter by damage type">
+            <button type="button" class="filter-chip active" data-filter="all">All</button>
+            <button type="button" class="filter-chip" data-filter="pothole">Pothole</button>
+            <button type="button" class="filter-chip" data-filter="crack">Crack</button>
+            <button type="button" class="filter-chip" data-filter="any_damage">Any Damage</button>
+            <button type="button" class="filter-chip" data-filter="no_damage">No Damage</button>
+          </div>
+          <button type="button" id="refreshDashboardBtn" class="btn btn-small btn-secondary">Refresh</button>
+        </div>
+
+        <div class="map-wrapper">
+          <div id="damageMap" class="damage-map"></div>
+          <div id="mapFallback" class="map-fallback hidden">
+            Interactive map tiles unavailable offline. Coordinates are still shown on each report card below.
+          </div>
+        </div>
+      </article>
+
+      <section class="reports-section">
+        <div class="section-heading">
+          <h2>Submitted Reports</h2>
+          <span id="reportsCountLabel" class="helper-pill">0 reports</span>
+        </div>
+        <div id="reportsGrid" class="reports-grid"></div>
+      </section>
+    </section>
+  </main>
+
+  <script
+    src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+    crossorigin=""
+  ></script>
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

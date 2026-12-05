@@ -1,0 +1,17 @@
+# Python & caches
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.venv/
+venv/
+env/
+
+# Runtime SQLite database & uploaded inspection images
+data/
+
+# OS & IDE files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

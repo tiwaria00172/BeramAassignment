@@ -1,0 +1,134 @@
+================================================================================
+BeRAM — AI-POWERED REAL-TIME ROAD DAMAGE DETECTION & AUTOMATIC REPORTING SYSTEM
+FINAL PROJECT SUMMARY
+================================================================================
+
+1. PROJECT OVERVIEW
+--------------------------------------------------------------------------------
+BeRAM is a mobile-first web application built around an existing custom-trained
+YOLOv8 segmentation model (models/best_baseline.pt) to detect and segment road
+potholes and cracks in real time, track unique damage instances across video
+frames, attach browser GPS coordinates, prevent duplicate reports, persist
+inspection data in SQLite, and manage reports via an interactive map & admin
+dashboard.
+
+2. TRAINED MODEL & EVALUATION METRICS (READ-ONLY / UNMODIFIED)
+--------------------------------------------------------------------------------
+- Model file          : models/best_baseline.pt (23,841,716 bytes, unmodified)
+- Model task          : segment (YOLOv8s-seg)
+- Classes             : 0 -> pothole, 1 -> crack
+- Independent test set evaluation:
+  * Overall Mask mAP@50    : 69.49%
+  * Overall Mask mAP@50-95 : 41.39%
+  * Pothole Mask mAP@50    : 93.50%
+  * Crack Mask mAP@50      : 45.50%
+- Training dataset (1,317 image-label pairs: 921 train / 263 val / 133 test):
+  * Roboflow Pothole Image Segmentation : 780 images (CC BY 4.0)
+  * DeepCrack                           : 537 images (Neurocomputing, 2019)
+
+3. ARCHITECTURE & PROJECT FILES
+--------------------------------------------------------------------------------
+Backend (Python + FastAPI + SQLAlchemy + SQLite):
+- backend/__init__.py    : Package marker
+- backend/config.py      : Paths, baseline metrics, live/predict imgsz, tracker defaults
+- backend/database.py    : SQLite engine, session factory, PRAGMA foreign_keys=ON,
+                           schema initialization and column migration guard
+- backend/models.py      : DamageReport and Detection ORM tables
+- backend/schemas.py     : Pydantic request/response contracts
+- backend/inference.py   : RoadDamageSegmenter (loads best_baseline.pt once, warms up
+                           480px & 640px graphs, extracts mask polygons & coverage %,
+                           renders semi-transparent segmentation overlays)
+- backend/tracker.py     : Haversine distance + multi-factor duplicate prevention
+                           (track_key + damage_type + GPS proximity + time window)
+- backend/repository.py  : Database CRUD, filtering/sorting/search, duplicate-safe
+                           registration, and analytics queries separated from routes
+- backend/main.py        : FastAPI app, lifespan startup, CORS, /media & frontend
+                           static serving, and /api/* endpoints
+
+Frontend (HTML / CSS / Vanilla JS + Leaflet + OpenStreetMap):
+- frontend/index.html        : 6-section responsive SPA + Inspect/Admin modal
+- frontend/css/styles.css    : Dark-navy mobile-responsive UI styles
+- frontend/js/api.js         : REST client for /api/* endpoints
+- frontend/js/live_tracker.js: Client-side IoU + centroid multi-frame confirmation
+                               tracker
+- frontend/js/camera.js      : Rear-camera getUserMedia stream + real-time polygon
+                               mask overlay canvas
+- frontend/js/geo.js         : Browser Geolocation API watcher (never fabricates
+                               coordinates; marks Awaiting Location if unavailable)
+- frontend/js/dashboard.js   : Overview KPIs, Damage Reports table/mobile cards,
+                               Leaflet map, Analytics bar charts, Inspect modal
+- frontend/js/app.js         : Live scanning loop, measured rolling FPS telemetry,
+                               auto-registration workflow, manual upload, settings
+
+Documentation, Testing & Deployment:
+- tests/test_api.py      : Automated pytest suite
+- pytest.ini             : Pytest configuration
+- requirements.txt       : Python dependencies
+- Dockerfile             : Containerized deployment configuration
+- README.md              : Setup, architecture, API, and usage documentation
+- .gitignore             : Excludes caches and runtime data/ files
+- predict.py             : Existing CLI inference script preserved from GitHub
+
+4. IMPLEMENTED API ENDPOINTS
+--------------------------------------------------------------------------------
+Model & Health:
+- GET  /api/health                        Model & SQLite health check
+- GET  /api/model-info                    Model metadata & evaluation metrics
+- POST /api/predict                       Full image segmentation + base64 overlay
+
+Live Scanning & Auto-Registration:
+- POST /api/live/detect                   Low-latency live frame polygon inference
+- POST /api/live/register                 Duplicate-safe auto-registration / update
+
+Damage Reports & Admin Management:
+- GET    /api/reports                     Search, filter, and sort reports
+- GET    /api/reports/{report_id}         Single report details & polygons
+- POST   /api/reports                     Manual upload report submission
+- PATCH  /api/reports/{report_id}         Admin status, notes & coordinate updates
+- DELETE /api/reports/{report_id}         Delete report and stored media files
+
+Analytics:
+- GET /api/analytics/summary              KPI totals, status counts, recent items
+- GET /api/analytics/damage-distribution  Class, status, source, and date buckets
+
+5. VERIFICATION & MEASURED RESULTS
+--------------------------------------------------------------------------------
+1. Automated Backend Suite (pytest -v): 6 passed in 12.10s
+   - test_existing_model_weights_untouched
+   - test_health_model_info_and_frontend
+   - test_predict_and_live_detect_endpoints
+   - test_manual_report_admin_patch_and_analytics
+   - test_live_register_duplicate_prevention
+   - test_segmentation_mask_extraction_and_overlay
+
+2. Local Live-Detect API Benchmark (15 frames, 480x360 JPEG, imgsz=480, ASGI TestClient):
+   - Measured throughput: 9.44 FPS (15 frames in 1.589s)
+   - Latency per frame  : avg 106.0 ms (min 101.2 ms, max 116.8 ms)
+   - Note: Over mobile networks / public tunnels, end-to-end FPS depends on
+     network round-trip latency and device camera speed.
+
+3. Live Browser & Network Verification:
+   - Local server running on http://0.0.0.0:8001 (http://localhost:8001)
+   - Public HTTPS tunnel: https://minds-lookup-press-bloggers.trycloudflare.com
+   - Verified all 6 UI sections loaded with HTTP 200 OK and zero console errors.
+
+4. GitHub Repository:
+   - https://github.com/tiwaria00172/BeramAassignment (branch: main)
+
+6. VERIFICATION SCOPE LIMITATIONS
+--------------------------------------------------------------------------------
+- Automated API tests, SQLite persistence, duplicate-prevention logic, and local
+  ASGI inference throughput were tested locally.
+- Physical smartphone field testing (moving vehicle/walking road capture, outdoor
+  GPS accuracy, cellular upload FPS, and production 24/7 cloud hosting) remains
+  to be verified on target field hardware.
+
+7. HOW TO RUN LOCALLY
+--------------------------------------------------------------------------------
+From d:\BeRamAssignment:
+  uvicorn backend.main:app --host 0.0.0.0 --port 8000
+
+Or via Docker:
+  docker build -t beram-road-damage .
+  docker run -p 8000:8000 beram-road-damage
+================================================================================

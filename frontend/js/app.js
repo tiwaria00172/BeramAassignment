@@ -12,6 +12,9 @@ const state = {
   currentOriginalUrl: null,
   currentAnnotatedBase64: null,
   showingAnnotated: true,
+  liveDetectEnabled: true,
+  liveLoopRunning: false,
+  liveSessionToken: 0,
 };
 
 const healthBadge = document.getElementById("healthBadge");
@@ -19,6 +22,7 @@ const tabButtons = document.querySelectorAll(".tab-btn");
 const tabPanels = document.querySelectorAll(".tab-panel");
 
 const startCameraBtn = document.getElementById("startCameraBtn");
+const toggleLiveBtn = document.getElementById("toggleLiveBtn");
 const captureBtn = document.getElementById("captureBtn");
 const stopCameraBtn = document.getElementById("stopCameraBtn");
 const fileInput = document.getElementById("fileInput");
@@ -47,6 +51,8 @@ const refreshDashboardBtn = document.getElementById("refreshDashboardBtn");
 const camera = new CameraController({
   videoEl: document.getElementById("cameraVideo"),
   canvasEl: document.getElementById("captureCanvas"),
+  overlayCanvasEl: document.getElementById("liveOverlayCanvas"),
+  hudEl: document.getElementById("liveHudBadge"),
   previewEl: document.getElementById("capturedPreview"),
   placeholderEl: document.getElementById("cameraPlaceholder"),
   statusEl: document.getElementById("cameraStatus"),
@@ -160,6 +166,79 @@ function setCapturedImage(blob, previewUrl) {
   submitReportBtn.disabled = false;
 }
 
+function updateLiveButtonUI() {
+  toggleLiveBtn.textContent = state.liveDetectEnabled ? "Live Detect: ON" : "Live Detect: PAUSED";
+  toggleLiveBtn.classList.toggle("btn-primary", state.liveDetectEnabled);
+  toggleLiveBtn.classList.toggle("btn-secondary", !state.liveDetectEnabled);
+}
+
+function stopCameraUI() {
+  state.liveSessionToken += 1;
+  state.liveLoopRunning = false;
+  camera.stop();
+  captureBtn.disabled = true;
+  stopCameraBtn.classList.add("hidden");
+  toggleLiveBtn.classList.add("hidden");
+}
+
+async function runLiveDetectionLoop(sessionToken) {
+  if (state.liveLoopRunning) return;
+  state.liveLoopRunning = true;
+
+  try {
+    while (
+      camera.isStreaming &&
+      state.liveDetectEnabled &&
+      sessionToken === state.liveSessionToken
+    ) {
+      const frameStart = performance.now();
+      try {
+        const { blob } = await camera.captureFrameBlob({
+          maxDimension: 640,
+          quality: 0.78,
+          updatePreview: false,
+        });
+
+        if (!camera.isStreaming || !state.liveDetectEnabled || sessionToken !== state.liveSessionToken) {
+          break;
+        }
+
+        const conf = Number(confSlider.value);
+        const data = await predictDamage(blob, conf);
+
+        if (!camera.isStreaming || !state.liveDetectEnabled || sessionToken !== state.liveSessionToken) {
+          break;
+        }
+
+        // Keep latest frame available for instant report submission even during live mode.
+        if (state.currentOriginalUrl) {
+          URL.revokeObjectURL(state.currentOriginalUrl);
+        }
+        state.currentImageBlob = blob;
+        state.currentOriginalUrl = URL.createObjectURL(blob);
+        submitReportBtn.disabled = false;
+        reanalyzeBtn.disabled = false;
+
+        camera.drawLiveSegmentation(data.detections, data.image_width, data.image_height);
+        renderDetections(data);
+
+        const roundTripMs = Math.round(performance.now() - frameStart);
+        camera.setHudText(
+          `LIVE · ${data.pothole_count} pothole · ${data.crack_count} crack · ${roundTripMs} ms`
+        );
+      } catch (err) {
+        camera.setHudText(`Live detect retrying... (${err.message || "error"})`);
+        await new Promise((r) => setTimeout(r, 400));
+      }
+
+      // Small yield so UI interactions remain responsive on mobile browsers.
+      await new Promise((r) => setTimeout(r, 80));
+    }
+  } finally {
+    state.liveLoopRunning = false;
+  }
+}
+
 async function checkBackendHealth() {
   try {
     const health = await fetchHealth();
@@ -194,25 +273,49 @@ tabButtons.forEach((btn) => {
 startCameraBtn.addEventListener("click", async () => {
   try {
     await camera.start();
+    state.liveDetectEnabled = true;
+    state.liveSessionToken += 1;
+    updateLiveButtonUI();
     captureBtn.disabled = false;
     stopCameraBtn.classList.remove("hidden");
+    toggleLiveBtn.classList.remove("hidden");
+    camera.setStatus("Live detection active");
+    camera.setHudText("LIVE · Starting segmentation...");
+    setFeedback("Live camera segmentation running. Point at road surface or freeze a frame to submit.", "");
+    runLiveDetectionLoop(state.liveSessionToken);
   } catch (err) {
     setFeedback(err.message, "error");
   }
 });
 
+toggleLiveBtn.addEventListener("click", () => {
+  state.liveDetectEnabled = !state.liveDetectEnabled;
+  updateLiveButtonUI();
+  if (state.liveDetectEnabled && camera.isStreaming) {
+    state.liveSessionToken += 1;
+    camera.setStatus("Live detection active");
+    camera.setHudText("LIVE · Resuming...");
+    runLiveDetectionLoop(state.liveSessionToken);
+  } else {
+    state.liveSessionToken += 1;
+    camera.clearOverlay();
+    camera.setStatus("Camera live (detection paused)");
+    camera.setHudText("LIVE PAUSED");
+  }
+});
+
 stopCameraBtn.addEventListener("click", () => {
-  camera.stop();
-  captureBtn.disabled = true;
-  stopCameraBtn.classList.add("hidden");
+  stopCameraUI();
 });
 
 captureBtn.addEventListener("click", async () => {
   try {
-    const { blob, previewUrl } = await camera.captureFrameBlob();
-    camera.stop();
-    captureBtn.disabled = true;
-    stopCameraBtn.classList.add("hidden");
+    const { blob, previewUrl } = await camera.captureFrameBlob({
+      maxDimension: 1280,
+      quality: 0.92,
+      updatePreview: true,
+    });
+    stopCameraUI();
     setCapturedImage(blob, previewUrl);
     await analyzeCurrentImage();
   } catch (err) {
@@ -224,9 +327,7 @@ fileInput.addEventListener("change", async (event) => {
   const file = event.target.files?.[0];
   if (!file) return;
   if (camera.isStreaming) {
-    camera.stop();
-    captureBtn.disabled = true;
-    stopCameraBtn.classList.add("hidden");
+    stopCameraUI();
   }
   const previewUrl = URL.createObjectURL(file);
   camera.showPreviewUrl(previewUrl);

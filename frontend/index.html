@@ -45,11 +45,13 @@
             <span id="cameraStatus" class="helper-pill">Camera idle</span>
           </div>
 
-          <div class="viewport-box">
+          <div class="viewport-box" id="cameraViewport">
             <video id="cameraVideo" class="media-frame hidden" autoplay playsinline muted></video>
+            <canvas id="liveOverlayCanvas" class="live-overlay hidden"></canvas>
+            <div id="liveHudBadge" class="live-hud hidden">Live AI: warming up...</div>
             <img id="capturedPreview" class="media-frame hidden" alt="Captured road surface" />
             <div id="cameraPlaceholder" class="placeholder-box">
-              <p>Start the rear camera for live inspection, or upload/take a road photo.</p>
+              <p>Start the rear camera for live continuous segmentation, or upload/take a road photo.</p>
               <p class="muted-note">
                 Note: Mobile browsers require HTTPS (or localhost) for live WebRTC camera streaming. File capture works everywhere.
               </p>
@@ -58,8 +60,9 @@
           </div>
 
           <div class="button-row">
-            <button type="button" id="startCameraBtn" class="btn btn-primary">Start Camera</button>
-            <button type="button" id="captureBtn" class="btn btn-accent" disabled>Capture &amp; Analyze</button>
+            <button type="button" id="startCameraBtn" class="btn btn-primary">Start Live Camera</button>
+            <button type="button" id="toggleLiveBtn" class="btn btn-secondary hidden">Live Detect: ON</button>
+            <button type="button" id="captureBtn" class="btn btn-accent" disabled>Freeze &amp; Capture</button>
             <button type="button" id="stopCameraBtn" class="btn btn-secondary hidden">Stop Camera</button>
             <label class="btn btn-outline file-label" for="fileInput">
               Upload / Phone Photo

@@ -60,6 +60,10 @@ class RoadDamageSegmenter:
         raw_names = getattr(self.model, "names", {}) or {}
         self.classes = {int(k): str(v) for k, v in raw_names.items()}
 
+        # Warm up model graph once at startup so the first live frame is fast.
+        dummy = np.zeros((320, 320, 3), dtype=np.uint8)
+        self.model.predict(source=dummy, imgsz=640, conf=DEFAULT_CONF_THRESHOLD, verbose=False)
+
     @property
     def is_loaded(self) -> bool:
         """Return True when the model instance has been initialized."""

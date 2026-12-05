@@ -1,8 +1,17 @@
 /**
- * Dashboard KPIs, Leaflet interactive map, damage filters, and submitted report cards.
+ * Overview KPIs, Reports Admin Table/Cards, Leaflet Map, Analytics Charts, and Inspect Modal.
  */
 
-import { deleteReport, fetchReports, fetchStats } from "./api.js";
+import {
+  deleteReport,
+  fetchAnalyticsSummary,
+  fetchDamageDistribution,
+  fetchReport,
+  fetchReports,
+  updateReport,
+} from "./api.js";
+
+const STATUS_OPTIONS = ["Pending Review", "Verified", "Resolved", "Rejected"];
 
 function escapeHtml(text) {
   const div = document.createElement("div");
@@ -10,116 +19,347 @@ function escapeHtml(text) {
   return div.innerHTML;
 }
 
-function formatDate(isoStr) {
+function formatTime(isoStr) {
   try {
     return new Date(isoStr).toLocaleString();
   } catch {
-    return isoStr;
+    return isoStr || "-";
+  }
+}
+
+function statusBadgeClass(status) {
+  switch (status) {
+    case "Verified":
+      return "badge-verified";
+    case "Resolved":
+      return "badge-resolved";
+    case "Rejected":
+      return "badge-rejected";
+    default:
+      return "badge-pending";
   }
 }
 
 export class DashboardController {
-  constructor({
-    kpiTotalEl,
-    kpiPotholesEl,
-    kpiCracksEl,
-    kpiGeotaggedEl,
-    reportsCountEl,
-    reportsGridEl,
-    mapEl,
-    mapFallbackEl,
-  }) {
-    this.kpiTotalEl = kpiTotalEl;
-    this.kpiPotholesEl = kpiPotholesEl;
-    this.kpiCracksEl = kpiCracksEl;
-    this.kpiGeotaggedEl = kpiGeotaggedEl;
-    this.reportsCountEl = reportsCountEl;
-    this.reportsGridEl = reportsGridEl;
-    this.mapEl = mapEl;
-    this.mapFallbackEl = mapFallbackEl;
-
-    this.activeFilter = "all";
+  constructor() {
     this.map = null;
     this.markersLayer = null;
+    this.modalReportId = null;
+    this.modalShowingAnnotated = true;
+    this._bindModalEvents();
+  }
+
+  _bindModalEvents() {
+    const modal = document.getElementById("reportModal");
+    const closeBtn = document.getElementById("closeModalBtn");
+    const toggleImgBtn = document.getElementById("modalToggleImgBtn");
+    const saveBtn = document.getElementById("modalSaveBtn");
+    const deleteBtn = document.getElementById("modalDeleteBtn");
+
+    closeBtn?.addEventListener("click", () => modal.classList.add("hidden"));
+    modal?.addEventListener("click", (e) => {
+      if (e.target === modal) modal.classList.add("hidden");
+    });
+
+    toggleImgBtn?.addEventListener("click", () => {
+      const img = document.getElementById("modalImage");
+      this.modalShowingAnnotated = !this.modalShowingAnnotated;
+      img.src = this.modalShowingAnnotated ? img.dataset.annotated : img.dataset.original;
+      toggleImgBtn.textContent = this.modalShowingAnnotated ? "Show Original" : "Show Segmentation Mask";
+    });
+
+    saveBtn?.addEventListener("click", async () => {
+      if (!this.modalReportId) return;
+      const status = document.getElementById("modalStatusSelect").value;
+      const notes = document.getElementById("modalNotesInput").value;
+      const latRaw = document.getElementById("modalLatInput").value.trim();
+      const lngRaw = document.getElementById("modalLngInput").value.trim();
+
+      const payload = { status, notes };
+      if (latRaw && lngRaw) {
+        payload.latitude = Number(latRaw);
+        payload.longitude = Number(lngRaw);
+      }
+
+      saveBtn.disabled = true;
+      try {
+        await updateReport(this.modalReportId, payload);
+        modal.classList.add("hidden");
+        await Promise.all([this.refreshOverview(), this.refreshReportsTable(), this.refreshMap()]);
+      } finally {
+        saveBtn.disabled = false;
+      }
+    });
+
+    deleteBtn?.addEventListener("click", async () => {
+      if (!this.modalReportId) return;
+      deleteBtn.disabled = true;
+      try {
+        await deleteReport(this.modalReportId);
+        modal.classList.add("hidden");
+        await Promise.all([
+          this.refreshOverview(),
+          this.refreshReportsTable(),
+          this.refreshMap(),
+          this.refreshAnalytics(),
+        ]);
+      } finally {
+        deleteBtn.disabled = false;
+      }
+    });
+  }
+
+  async openReportModal(reportId) {
+    const report = await fetchReport(reportId);
+    this.modalReportId = report.id;
+    this.modalShowingAnnotated = true;
+
+    document.getElementById("modalTitle").textContent = `Report #${report.id} · ${report.damage_type.toUpperCase()}`;
+    const img = document.getElementById("modalImage");
+    img.dataset.annotated = report.annotated_image_url;
+    img.dataset.original = report.original_image_url;
+    img.src = report.annotated_image_url;
+    document.getElementById("modalToggleImgBtn").textContent = "Show Original";
+
+    document.getElementById("modalMeta").innerHTML = `
+      <div><strong>Damage Type:</strong> ${escapeHtml(report.damage_type)} (${(report.confidence * 100).toFixed(1)}%)</div>
+      <div><strong>Source:</strong> ${escapeHtml(report.source)} · <strong>Observations:</strong> ${report.observation_count}</div>
+      <div><strong>First Seen:</strong> ${escapeHtml(formatTime(report.created_at))}</div>
+      <div><strong>Last Observed:</strong> ${escapeHtml(formatTime(report.last_observed_at))}</div>
+      <div><strong>Location Status:</strong> ${escapeHtml(report.location_status)}</div>
+    `;
+
+    document.getElementById("modalStatusSelect").value = report.status;
+    document.getElementById("modalNotesInput").value = report.notes || "";
+    document.getElementById("modalLatInput").value = report.latitude !== null ? String(report.latitude) : "";
+    document.getElementById("modalLngInput").value = report.longitude !== null ? String(report.longitude) : "";
+
+    document.getElementById("reportModal").classList.remove("hidden");
+  }
+
+  async refreshOverview() {
+    const summary = await fetchAnalyticsSummary();
+    document.getElementById("ovTotalReports").textContent = String(summary.total_reports);
+    document.getElementById("ovPotholes").textContent = String(summary.unique_potholes);
+    document.getElementById("ovCracks").textContent = String(summary.unique_cracks);
+    document.getElementById("ovPending").textContent = String(summary.pending_review_count);
+    document.getElementById("ovVerified").textContent = String(summary.verified_count);
+    document.getElementById("ovResolved").textContent = String(summary.resolved_count);
+    document.getElementById("ovAwaitingLoc").textContent = String(summary.awaiting_location_count);
+
+    const recentEl = document.getElementById("overviewRecentList");
+    recentEl.innerHTML = "";
+    if (!summary.recent_reports.length) {
+      recentEl.innerHTML = `<div class="empty-state">No road damage reports registered yet. Start Live Monitoring or upload an image.</div>`;
+      return;
+    }
+
+    summary.recent_reports.forEach((report) => {
+      const card = document.createElement("div");
+      card.className = "recent-item";
+      card.innerHTML = `
+        <img src="${escapeHtml(report.annotated_image_url)}" alt="Report ${report.id}" />
+        <div class="recent-info">
+          <div class="recent-title">
+            <strong>#${report.id} · ${escapeHtml(report.damage_type)}</strong>
+            <span class="badge ${statusBadgeClass(report.status)}">${escapeHtml(report.status)}</span>
+          </div>
+          <div class="muted-note">
+            Conf ${(report.confidence * 100).toFixed(1)}% · Obs ${report.observation_count} · ${escapeHtml(report.source)}
+          </div>
+          <div class="muted-note">
+            ${report.latitude !== null ? `${report.latitude.toFixed(5)}, ${report.longitude.toFixed(5)}` : "Awaiting Location"} · ${escapeHtml(formatTime(report.created_at))}
+          </div>
+        </div>
+      `;
+      card.addEventListener("click", () => this.openReportModal(report.id));
+      recentEl.appendChild(card);
+    });
+  }
+
+  async refreshReportsTable() {
+    const params = {
+      q: document.getElementById("repSearchInput")?.value.trim() || "",
+      damage_type: document.getElementById("repTypeFilter")?.value || "all",
+      status: document.getElementById("repStatusFilter")?.value || "all",
+      source: document.getElementById("repSourceFilter")?.value || "all",
+      sort_by: document.getElementById("repSortBy")?.value || "created_at",
+      sort_dir: document.getElementById("repSortDir")?.value || "desc",
+    };
+
+    const data = await fetchReports(params);
+    document.getElementById("repCountLabel").textContent = `${data.count} report${data.count === 1 ? "" : "s"}`;
+
+    const tbody = document.getElementById("reportsTableBody");
+    const mobileCards = document.getElementById("reportsMobileCards");
+    tbody.innerHTML = "";
+    mobileCards.innerHTML = "";
+
+    if (!data.reports.length) {
+      tbody.innerHTML = `<tr><td colspan="9" class="empty-cell">No reports match the current filters.</td></tr>`;
+      mobileCards.innerHTML = `<div class="empty-state">No reports match the current filters.</div>`;
+      return;
+    }
+
+    data.reports.forEach((report) => {
+      const coordsStr = report.latitude !== null && report.longitude !== null
+        ? `${report.latitude.toFixed(5)}, ${report.longitude.toFixed(5)}`
+        : "Awaiting Location";
+
+      // Desktop table row
+      const tr = document.createElement("tr");
+      tr.innerHTML = `
+        <td>#${report.id}</td>
+        <td><img class="table-thumb" src="${escapeHtml(report.annotated_image_url)}" alt="Report ${report.id}" /></td>
+        <td><span class="badge ${report.damage_type === "pothole" ? "badge-pothole" : report.damage_type === "crack" ? "badge-crack" : "badge-neutral"}">${escapeHtml(report.damage_type)}</span></td>
+        <td>${(report.confidence * 100).toFixed(1)}%</td>
+        <td class="mono-cell">${escapeHtml(coordsStr)}</td>
+        <td>${escapeHtml(formatTime(report.created_at))}</td>
+        <td>${report.observation_count}</td>
+        <td></td>
+        <td></td>
+      `;
+
+      const statusCell = tr.children[7];
+      const select = document.createElement("select");
+      select.className = "inline-select";
+      STATUS_OPTIONS.forEach((opt) => {
+        const optionEl = document.createElement("option");
+        optionEl.value = opt;
+        optionEl.textContent = opt;
+        optionEl.selected = opt === report.status;
+        select.appendChild(optionEl);
+      });
+      select.addEventListener("change", async () => {
+        await updateReport(report.id, { status: select.value });
+        await this.refreshOverview();
+      });
+      statusCell.appendChild(select);
+
+      const actionCell = tr.children[8];
+      const inspectBtn = document.createElement("button");
+      inspectBtn.type = "button";
+      inspectBtn.className = "btn btn-small btn-secondary";
+      inspectBtn.textContent = "Inspect";
+      inspectBtn.addEventListener("click", () => this.openReportModal(report.id));
+      actionCell.appendChild(inspectBtn);
+
+      tr.querySelector(".table-thumb").addEventListener("click", () => this.openReportModal(report.id));
+      tbody.appendChild(tr);
+
+      // Mobile card
+      const mCard = document.createElement("article");
+      mCard.className = "mobile-report-card";
+      mCard.innerHTML = `
+        <img src="${escapeHtml(report.annotated_image_url)}" alt="Report ${report.id}" />
+        <div class="mobile-card-body">
+          <div class="recent-title">
+            <strong>#${report.id} · ${escapeHtml(report.damage_type)} (${(report.confidence * 100).toFixed(1)}%)</strong>
+            <span class="badge ${statusBadgeClass(report.status)}">${escapeHtml(report.status)}</span>
+          </div>
+          <div class="muted-note">Obs: ${report.observation_count} · ${escapeHtml(report.source)}</div>
+          <div class="muted-note">${escapeHtml(coordsStr)} · ${escapeHtml(formatTime(report.created_at))}</div>
+        </div>
+      `;
+      const mActions = document.createElement("div");
+      mActions.className = "mobile-card-actions";
+      const mSelect = select.cloneNode(true);
+      mSelect.value = report.status;
+      mSelect.addEventListener("change", async () => {
+        await updateReport(report.id, { status: mSelect.value });
+        await this.refreshOverview();
+      });
+      const mInspect = document.createElement("button");
+      mInspect.type = "button";
+      mInspect.className = "btn btn-small btn-primary";
+      mInspect.textContent = "Inspect";
+      mInspect.addEventListener("click", () => this.openReportModal(report.id));
+      mActions.append(mSelect, mInspect);
+      mCard.querySelector(".mobile-card-body").appendChild(mActions);
+      mobileCards.appendChild(mCard);
+    });
   }
 
   initMap() {
+    const mapEl = document.getElementById("damageMap");
+    const fallbackEl = document.getElementById("mapFallback");
     if (this.map) {
-      setTimeout(() => this.map.invalidateSize(), 100);
+      setTimeout(() => this.map.invalidateSize(), 120);
       return;
     }
-
     if (typeof window.L === "undefined") {
-      this.mapFallbackEl.classList.remove("hidden");
-      this.mapEl.classList.add("hidden");
+      fallbackEl.classList.remove("hidden");
+      mapEl.classList.add("hidden");
       return;
     }
 
-    this.map = window.L.map(this.mapEl).setView([20.5937, 78.9629], 4);
-    const tileLayer = window.L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+    this.map = window.L.map(mapEl).setView([20.5937, 78.9629], 5);
+    const tiles = window.L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
       attribution: "&copy; OpenStreetMap contributors",
       maxZoom: 19,
     });
-    tileLayer.on("tileerror", () => {
-      this.mapFallbackEl.classList.remove("hidden");
-    });
-    tileLayer.addTo(this.map);
-
+    tiles.on("tileerror", () => fallbackEl.classList.remove("hidden"));
+    tiles.addTo(this.map);
     this.markersLayer = window.L.layerGroup().addTo(this.map);
   }
 
-  async refresh(filter = this.activeFilter) {
-    this.activeFilter = filter;
-    const [stats, listData] = await Promise.all([
-      fetchStats(filter),
-      fetchReports(filter),
-    ]);
+  async refreshMap() {
+    this.initMap();
+    const damageType = document.getElementById("mapTypeFilter")?.value || "all";
+    const status = document.getElementById("mapStatusFilter")?.value || "all";
+    const dateFromRaw = document.getElementById("mapDateFrom")?.value;
+    const dateToRaw = document.getElementById("mapDateTo")?.value;
 
-    this.kpiTotalEl.textContent = String(stats.total_reports);
-    this.kpiPotholesEl.textContent = String(stats.pothole_count);
-    this.kpiCracksEl.textContent = String(stats.crack_count);
-    this.kpiGeotaggedEl.textContent = String(stats.geotagged_reports);
+    const params = { damage_type: damageType, status, limit: 500 };
+    if (dateFromRaw) params.date_from = `${dateFromRaw}T00:00:00Z`;
+    if (dateToRaw) params.date_to = `${dateToRaw}T23:59:59Z`;
 
-    this.reportsCountEl.textContent = `${listData.count} report${listData.count === 1 ? "" : "s"}`;
-    this.renderReports(listData.reports);
-    this.renderMapMarkers(listData.reports);
-  }
-
-  renderMapMarkers(reports) {
-    if (!this.map || !this.markersLayer) return;
-    this.markersLayer.clearLayers();
-
-    const geotagged = reports.filter(
+    const data = await fetchReports(params);
+    const geotagged = data.reports.filter(
       (r) => typeof r.latitude === "number" && typeof r.longitude === "number"
     );
-    if (geotagged.length === 0) return;
+    const awaitingCount = data.reports.length - geotagged.length;
+
+    document.getElementById("mapStatsLabel").textContent =
+      `Showing ${geotagged.length} geotagged report(s) · ${awaitingCount} awaiting location`;
+
+    if (!this.map || !this.markersLayer) return;
+    this.markersLayer.clearLayers();
+    if (!geotagged.length) return;
 
     const bounds = [];
     geotagged.forEach((report) => {
-      const color = report.pothole_count > 0
-        ? "#ef4444"
-        : report.crack_count > 0
-          ? "#f59e0b"
-          : "#64748b";
+      const isPothole = report.damage_type === "pothole" || report.pothole_count > 0;
+      const isCrack = report.damage_type === "crack";
+      const fillColor = isPothole ? "#ef4444" : isCrack ? "#f59e0b" : "#64748b";
 
       const marker = window.L.circleMarker([report.latitude, report.longitude], {
-        radius: 9,
+        radius: isPothole ? 10 : 8,
         color: "#ffffff",
         weight: 2,
-        fillColor: color,
-        fillOpacity: 0.9,
+        fillColor,
+        fillOpacity: 0.92,
       });
 
-      const popupHtml = `
-        <div style="min-width:190px">
-          <strong>Report #${report.id}</strong><br/>
-          <small>${escapeHtml(formatDate(report.created_at))}</small><br/>
-          <span>Potholes: <b>${report.pothole_count}</b> | Cracks: <b>${report.crack_count}</b></span>
-          ${report.notes ? `<p style="margin:4px 0 0;font-size:12px">${escapeHtml(report.notes)}</p>` : ""}
-          <img src="${escapeHtml(report.annotated_image_url)}" alt="Segmented damage" />
-        </div>
+      const popupEl = document.createElement("div");
+      popupEl.style.minWidth = "205px";
+      popupEl.innerHTML = `
+        <strong>#${report.id} · ${escapeHtml(report.damage_type.toUpperCase())}</strong><br/>
+        <span style="font-size:12px">Conf: <b>${(report.confidence * 100).toFixed(1)}%</b> · Obs: <b>${report.observation_count}</b></span><br/>
+        <span style="font-size:12px">Status: <b>${escapeHtml(report.status)}</b></span><br/>
+        <span style="font-size:11px;color:#475569">${report.latitude.toFixed(5)}, ${report.longitude.toFixed(5)}</span><br/>
+        <span style="font-size:11px;color:#475569">${escapeHtml(formatTime(report.created_at))}</span>
+        <img src="${escapeHtml(report.annotated_image_url)}" alt="Report ${report.id}" style="width:100%;max-width:210px;border-radius:6px;margin-top:6px;display:block;" />
       `;
-      marker.bindPopup(popupHtml);
+      const inspectBtn = document.createElement("button");
+      inspectBtn.type = "button";
+      inspectBtn.textContent = "Inspect / Update Status";
+      inspectBtn.style.cssText =
+        "margin-top:6px;width:100%;padding:5px 8px;border:none;border-radius:6px;background:#2563eb;color:#fff;font-weight:600;cursor:pointer;";
+      inspectBtn.addEventListener("click", () => this.openReportModal(report.id));
+      popupEl.appendChild(inspectBtn);
+
+      marker.bindPopup(popupEl);
       marker.addTo(this.markersLayer);
       bounds.push([report.latitude, report.longitude]);
     });
@@ -131,105 +371,49 @@ export class DashboardController {
     }
   }
 
-  renderReports(reports) {
-    this.reportsGridEl.innerHTML = "";
-    if (!reports.length) {
-      const empty = document.createElement("div");
-      empty.className = "card placeholder-box";
-      empty.textContent = "No reports match the selected filter yet.";
-      this.reportsGridEl.appendChild(empty);
+  async refreshAnalytics() {
+    const dist = await fetchDamageDistribution();
+    this._renderBarGroup("chartDamageType", dist.by_damage_type, {
+      pothole: "#ef4444",
+      crack: "#f59e0b",
+      none: "#64748b",
+    });
+    this._renderBarGroup("chartStatus", dist.by_status, {
+      "Pending Review": "#f59e0b",
+      Verified: "#3b82f6",
+      Resolved: "#10b981",
+      Rejected: "#ef4444",
+    });
+    this._renderBarGroup("chartSource", dist.by_source, {
+      live_camera: "#10b981",
+      manual_upload: "#3b82f6",
+    });
+    this._renderBarGroup("chartDate", dist.by_date, {});
+  }
+
+  _renderBarGroup(containerId, items, colorMap) {
+    const container = document.getElementById(containerId);
+    container.innerHTML = "";
+    if (!items.length) {
+      container.innerHTML = `<div class="muted-note">No data recorded yet.</div>`;
       return;
     }
-
-    reports.forEach((report) => {
-      const card = document.createElement("article");
-      card.className = "report-card";
-
-      const media = document.createElement("div");
-      media.className = "report-card-media";
-
-      const img = document.createElement("img");
-      img.src = report.annotated_image_url;
-      img.alt = `Report #${report.id} segmentation`;
-      let showingSegmented = true;
-
-      const toggleBtn = document.createElement("button");
-      toggleBtn.type = "button";
-      toggleBtn.className = "report-img-toggle";
-      toggleBtn.textContent = "Mask";
-      toggleBtn.addEventListener("click", () => {
-        showingSegmented = !showingSegmented;
-        img.src = showingSegmented ? report.annotated_image_url : report.original_image_url;
-        toggleBtn.textContent = showingSegmented ? "Mask" : "Original";
-      });
-
-      media.append(img, toggleBtn);
-
-      const body = document.createElement("div");
-      body.className = "report-card-body";
-
-      const meta = document.createElement("div");
-      meta.className = "report-meta";
-      const idSpan = document.createElement("span");
-      idSpan.textContent = `Report #${report.id}`;
-      const timeSpan = document.createElement("span");
-      timeSpan.textContent = formatDate(report.created_at);
-      meta.append(idSpan, timeSpan);
-
-      const badges = document.createElement("div");
-      badges.className = "summary-strip";
-
-      const potholeBadge = document.createElement("span");
-      potholeBadge.className = "badge badge-pothole";
-      potholeBadge.textContent = `Pothole: ${report.pothole_count}`;
-
-      const crackBadge = document.createElement("span");
-      crackBadge.className = "badge badge-crack";
-      crackBadge.textContent = `Crack: ${report.crack_count}`;
-
-      badges.append(potholeBadge, crackBadge);
-
-      const coords = document.createElement("div");
-      coords.className = "muted-note";
-      coords.textContent = report.latitude !== null && report.longitude !== null
-        ? `Location (${report.location_source}): ${report.latitude.toFixed(5)}, ${report.longitude.toFixed(5)}`
-        : "Location: Not attached";
-
-      body.append(meta, badges, coords);
-
-      if (report.notes) {
-        const notesP = document.createElement("p");
-        notesP.className = "report-notes";
-        notesP.textContent = report.notes;
-        body.appendChild(notesP);
-      }
-
-      const actions = document.createElement("div");
-      actions.className = "report-card-actions";
-
-      const confInfo = document.createElement("span");
-      confInfo.className = "muted-note";
-      confInfo.textContent = `Conf >= ${(report.confidence_threshold * 100).toFixed(0)}%`;
-
-      const delBtn = document.createElement("button");
-      delBtn.type = "button";
-      delBtn.className = "btn btn-small btn-danger";
-      delBtn.textContent = "Delete";
-      delBtn.addEventListener("click", async () => {
-        delBtn.disabled = true;
-        try {
-          await deleteReport(report.id);
-          await this.refresh();
-        } catch {
-          delBtn.disabled = false;
-        }
-      });
-
-      actions.append(confInfo, delBtn);
-      body.appendChild(actions);
-
-      card.append(media, body);
-      this.reportsGridEl.appendChild(card);
+    const maxVal = Math.max(...items.map((i) => i.count), 1);
+    items.forEach((item) => {
+      const pct = Math.round((item.count / maxVal) * 100);
+      const color = colorMap[item.label] || "#3b82f6";
+      const row = document.createElement("div");
+      row.className = "bar-row";
+      row.innerHTML = `
+        <div class="bar-label">
+          <span>${escapeHtml(item.label)}</span>
+          <strong>${item.count}</strong>
+        </div>
+        <div class="bar-track">
+          <div class="bar-fill" style="width:${pct}%;background:${color}"></div>
+        </div>
+      `;
+      container.appendChild(row);
     });
   }
 }

@@ -1,0 +1,414 @@
+"""Database repository layer separating SQLAlchemy persistence from FastAPI routes."""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timedelta, timezone
+from typing import Literal
+
+from sqlalchemy import asc, desc, func, or_, select
+from sqlalchemy.orm import Session, selectinload
+
+from backend.config import DEFAULT_DUPLICATE_RADIUS_M, DEFAULT_DUPLICATE_WINDOW_S
+from backend.inference import InferenceResult
+from backend.models import DamageReport, Detection
+from backend.schemas import (
+    AnalyticsSummaryResponse,
+    DamageDistributionResponse,
+    DetectionOut,
+    DistributionItem,
+    ReportOut,
+    ReportUpdateRequest,
+)
+from backend.tracker import find_duplicate_report
+
+
+def serialize_report(report: DamageReport) -> ReportOut:
+    """Convert a DamageReport ORM instance into its API response model."""
+    detections = [
+        DetectionOut(
+            class_id=det.class_id,
+            class_name=det.class_name,
+            confidence=det.confidence,
+            bbox=json.loads(det.bbox_json),
+            mask_polygon=json.loads(det.mask_polygon_json),
+            mask_area_px=det.mask_area_px,
+            mask_coverage_pct=det.mask_coverage_pct,
+        )
+        for det in report.detections
+    ]
+    return ReportOut(
+        id=report.id,
+        created_at=report.created_at,
+        last_observed_at=report.last_observed_at,
+        damage_type=report.damage_type,
+        confidence=report.confidence,
+        latitude=report.latitude,
+        longitude=report.longitude,
+        gps_accuracy_m=report.gps_accuracy_m,
+        location_source=report.location_source,
+        location_status=report.location_status,
+        status=report.status,
+        source=report.source,
+        observation_count=report.observation_count,
+        track_key=report.track_key,
+        notes=report.notes,
+        confidence_threshold=report.confidence_threshold,
+        image_width=report.image_width,
+        image_height=report.image_height,
+        original_image_url=f"/media/{report.original_image_filename}",
+        annotated_image_url=f"/media/{report.annotated_image_filename}",
+        total_detections=report.total_detections,
+        pothole_count=report.pothole_count,
+        crack_count=report.crack_count,
+        detections=detections,
+    )
+
+
+def _derive_primary_damage(
+    detections: list[DetectionOut],
+    preferred_damage_type: str | None = None,
+) -> tuple[str, float]:
+    """Determine primary damage_type and highest matching confidence for a report."""
+    if not detections:
+        return "none", 0.0
+
+    if preferred_damage_type:
+        matching = [d for d in detections if d.class_name.lower() == preferred_damage_type.lower()]
+        if matching:
+            best = max(matching, key=lambda d: d.confidence)
+            return best.class_name.lower(), best.confidence
+
+    best = max(detections, key=lambda d: d.confidence)
+    return best.class_name.lower(), best.confidence
+
+
+def create_report_record(
+    db: Session,
+    result: InferenceResult,
+    original_filename: str,
+    annotated_filename: str,
+    latitude: float | None,
+    longitude: float | None,
+    gps_accuracy_m: float | None,
+    location_source: str,
+    source: Literal["live_camera", "manual_upload"],
+    notes: str | None = None,
+    track_key: str | None = None,
+    preferred_damage_type: str | None = None,
+) -> DamageReport:
+    """Persist a new DamageReport and its Detection polygons to SQLite."""
+    now = datetime.now(timezone.utc)
+    damage_type, top_confidence = _derive_primary_damage(result.detections, preferred_damage_type)
+
+    has_coords = latitude is not None and longitude is not None
+    clean_loc_source = location_source if has_coords else "none"
+    loc_status = "captured" if has_coords else "awaiting_location"
+
+    report = DamageReport(
+        created_at=now,
+        last_observed_at=now,
+        damage_type=damage_type,
+        confidence=round(float(top_confidence), 4),
+        latitude=latitude,
+        longitude=longitude,
+        gps_accuracy_m=gps_accuracy_m if has_coords else None,
+        location_source=clean_loc_source,
+        location_status=loc_status,
+        status="Pending Review",
+        source=source,
+        observation_count=1,
+        track_key=track_key,
+        notes=notes.strip() if notes and notes.strip() else None,
+        confidence_threshold=result.confidence_threshold,
+        image_width=result.image_width,
+        image_height=result.image_height,
+        original_image_filename=original_filename,
+        annotated_image_filename=annotated_filename,
+        total_detections=result.total_detections,
+        pothole_count=result.pothole_count,
+        crack_count=result.crack_count,
+    )
+
+    for det in result.detections:
+        report.detections.append(
+            Detection(
+                class_id=det.class_id,
+                class_name=det.class_name,
+                confidence=det.confidence,
+                bbox_json=json.dumps(det.bbox),
+                mask_polygon_json=json.dumps(det.mask_polygon),
+                mask_area_px=det.mask_area_px,
+                mask_coverage_pct=det.mask_coverage_pct,
+            )
+        )
+
+    db.add(report)
+    db.commit()
+    db.refresh(report)
+    return report
+
+
+def register_or_update_live_report(
+    db: Session,
+    result: InferenceResult,
+    original_filename: str,
+    annotated_filename: str,
+    latitude: float | None,
+    longitude: float | None,
+    gps_accuracy_m: float | None,
+    location_source: str,
+    track_key: str | None,
+    preferred_damage_type: str | None,
+    notes: str | None,
+    duplicate_radius_m: float = DEFAULT_DUPLICATE_RADIUS_M,
+    duplicate_window_s: float = DEFAULT_DUPLICATE_WINDOW_S,
+) -> tuple[Literal["created", "updated_existing"], str, DamageReport]:
+    """
+    Register a confirmed live detection, or update observation_count if duplicate.
+
+    Returns (action, reason, report).
+    """
+    now = datetime.now(timezone.utc)
+    damage_type, top_confidence = _derive_primary_damage(result.detections, preferred_damage_type)
+
+    cutoff = now - timedelta(seconds=duplicate_window_s)
+    recent_candidates = list(
+        db.scalars(
+            select(DamageReport)
+            .options(selectinload(DamageReport.detections))
+            .where(
+                DamageReport.damage_type == damage_type,
+                DamageReport.last_observed_at >= cutoff,
+            )
+            .order_by(DamageReport.last_observed_at.desc())
+            .limit(100)
+        ).all()
+    )
+
+    match = find_duplicate_report(
+        candidates=recent_candidates,
+        damage_type=damage_type,
+        latitude=latitude,
+        longitude=longitude,
+        track_key=track_key,
+        now=now,
+        duplicate_radius_m=duplicate_radius_m,
+        duplicate_window_s=duplicate_window_s,
+    )
+
+    if match.report is not None:
+        existing = match.report
+        existing.observation_count += 1
+        existing.last_observed_at = now
+        if top_confidence > existing.confidence:
+            existing.confidence = round(float(top_confidence), 4)
+        # Upgrade coordinates if existing report was awaiting location and GPS is now available.
+        if existing.latitude is None and latitude is not None and longitude is not None:
+            existing.latitude = latitude
+            existing.longitude = longitude
+            existing.gps_accuracy_m = gps_accuracy_m
+            existing.location_source = location_source
+            existing.location_status = "captured"
+        db.commit()
+        db.refresh(existing)
+        return "updated_existing", match.reason, existing
+
+    created = create_report_record(
+        db=db,
+        result=result,
+        original_filename=original_filename,
+        annotated_filename=annotated_filename,
+        latitude=latitude,
+        longitude=longitude,
+        gps_accuracy_m=gps_accuracy_m,
+        location_source=location_source,
+        source="live_camera",
+        notes=notes,
+        track_key=track_key,
+        preferred_damage_type=preferred_damage_type,
+    )
+    return "created", match.reason, created
+
+
+def query_reports(
+    db: Session,
+    damage_type: str = "all",
+    status: str = "all",
+    source: str = "all",
+    location_status: str = "all",
+    search: str | None = None,
+    date_from: datetime | None = None,
+    date_to: datetime | None = None,
+    sort_by: Literal["created_at", "confidence", "observation_count", "id"] = "created_at",
+    sort_dir: Literal["asc", "desc"] = "desc",
+    limit: int = 200,
+) -> list[DamageReport]:
+    """Query reports with search, category/status/date filters, and ordering."""
+    stmt = select(DamageReport).options(selectinload(DamageReport.detections))
+
+    if damage_type == "pothole":
+        stmt = stmt.where(or_(DamageReport.damage_type == "pothole", DamageReport.pothole_count > 0))
+    elif damage_type == "crack":
+        stmt = stmt.where(or_(DamageReport.damage_type == "crack", DamageReport.crack_count > 0))
+    elif damage_type == "any_damage":
+        stmt = stmt.where(DamageReport.total_detections > 0)
+    elif damage_type == "no_damage":
+        stmt = stmt.where(DamageReport.total_detections == 0)
+
+    if status and status != "all":
+        stmt = stmt.where(DamageReport.status == status)
+    if source and source != "all":
+        stmt = stmt.where(DamageReport.source == source)
+    if location_status and location_status != "all":
+        stmt = stmt.where(DamageReport.location_status == location_status)
+    if date_from is not None:
+        stmt = stmt.where(DamageReport.created_at >= date_from)
+    if date_to is not None:
+        stmt = stmt.where(DamageReport.created_at <= date_to)
+    if search and search.strip():
+        term = f"%{search.strip()}%"
+        filters = [
+            DamageReport.damage_type.ilike(term),
+            DamageReport.status.ilike(term),
+            DamageReport.notes.ilike(term),
+        ]
+        if search.strip().isdigit():
+            filters.append(DamageReport.id == int(search.strip()))
+        stmt = stmt.where(or_(*filters))
+
+    sort_column_map = {
+        "created_at": DamageReport.created_at,
+        "confidence": DamageReport.confidence,
+        "observation_count": DamageReport.observation_count,
+        "id": DamageReport.id,
+    }
+    sort_col = sort_column_map.get(sort_by, DamageReport.created_at)
+    order_fn = asc if sort_dir == "asc" else desc
+    stmt = stmt.order_by(order_fn(sort_col), desc(DamageReport.id)).limit(limit)
+
+    return list(db.scalars(stmt).all())
+
+
+def get_report_by_id(db: Session, report_id: int) -> DamageReport | None:
+    """Fetch a single report with eager-loaded detections."""
+    stmt = (
+        select(DamageReport)
+        .options(selectinload(DamageReport.detections))
+        .where(DamageReport.id == report_id)
+    )
+    return db.scalars(stmt).first()
+
+
+def update_report_record(
+    db: Session,
+    report: DamageReport,
+    payload: ReportUpdateRequest,
+) -> DamageReport:
+    """Apply admin status, notes, or coordinate updates to an existing report."""
+    if payload.status is not None:
+        report.status = payload.status
+    if payload.notes is not None:
+        cleaned = payload.notes.strip()
+        report.notes = cleaned if cleaned else None
+    if payload.latitude is not None and payload.longitude is not None:
+        report.latitude = payload.latitude
+        report.longitude = payload.longitude
+        report.location_source = "manual"
+        report.location_status = "captured"
+
+    db.commit()
+    db.refresh(report)
+    return report
+
+
+def delete_report_record(db: Session, report: DamageReport) -> tuple[str, str]:
+    """Delete report from SQLite and return stored media filenames for cleanup."""
+    orig = report.original_image_filename
+    ann = report.annotated_image_filename
+    db.delete(report)
+    db.commit()
+    return orig, ann
+
+
+def get_analytics_summary(db: Session) -> AnalyticsSummaryResponse:
+    """Compute dashboard summary statistics and recent detections."""
+    total_reports = int(db.scalar(select(func.count(DamageReport.id))) or 0)
+    unique_potholes = int(
+        db.scalar(select(func.count(DamageReport.id)).where(DamageReport.damage_type == "pothole"))
+        or 0
+    )
+    unique_cracks = int(
+        db.scalar(select(func.count(DamageReport.id)).where(DamageReport.damage_type == "crack"))
+        or 0
+    )
+    total_pothole_detections = int(
+        db.scalar(select(func.coalesce(func.sum(DamageReport.pothole_count), 0))) or 0
+    )
+    total_crack_detections = int(
+        db.scalar(select(func.coalesce(func.sum(DamageReport.crack_count), 0))) or 0
+    )
+    pending_review_count = int(
+        db.scalar(select(func.count(DamageReport.id)).where(DamageReport.status == "Pending Review"))
+        or 0
+    )
+    verified_count = int(
+        db.scalar(select(func.count(DamageReport.id)).where(DamageReport.status == "Verified")) or 0
+    )
+    resolved_count = int(
+        db.scalar(select(func.count(DamageReport.id)).where(DamageReport.status == "Resolved")) or 0
+    )
+    rejected_count = int(
+        db.scalar(select(func.count(DamageReport.id)).where(DamageReport.status == "Rejected")) or 0
+    )
+    awaiting_location_count = int(
+        db.scalar(
+            select(func.count(DamageReport.id)).where(
+                DamageReport.location_status == "awaiting_location"
+            )
+        )
+        or 0
+    )
+    geotagged_reports = int(
+        db.scalar(
+            select(func.count(DamageReport.id)).where(
+                DamageReport.latitude.is_not(None),
+                DamageReport.longitude.is_not(None),
+            )
+        )
+        or 0
+    )
+
+    recent = query_reports(db, limit=6)
+    return AnalyticsSummaryResponse(
+        total_reports=total_reports,
+        unique_potholes=unique_potholes,
+        unique_cracks=unique_cracks,
+        total_pothole_detections=total_pothole_detections,
+        total_crack_detections=total_crack_detections,
+        pending_review_count=pending_review_count,
+        verified_count=verified_count,
+        resolved_count=resolved_count,
+        rejected_count=rejected_count,
+        awaiting_location_count=awaiting_location_count,
+        geotagged_reports=geotagged_reports,
+        recent_reports=[serialize_report(r) for r in recent],
+    )
+
+
+def get_damage_distribution(db: Session) -> DamageDistributionResponse:
+    """Compute distribution buckets by damage type, status, source, and date."""
+    reports = list(db.scalars(select(DamageReport).order_by(DamageReport.created_at.asc())).all())
+
+    def _bucket(values: list[str]) -> list[DistributionItem]:
+        counts: dict[str, int] = {}
+        for v in values:
+            counts[v] = counts.get(v, 0) + 1
+        return [DistributionItem(label=k, count=v) for k, v in counts.items()]
+
+    return DamageDistributionResponse(
+        by_damage_type=_bucket([r.damage_type for r in reports]),
+        by_status=_bucket([r.status for r in reports]),
+        by_source=_bucket([r.source for r in reports]),
+        by_date=_bucket([r.created_at.strftime("%Y-%m-%d") for r in reports]),
+    )

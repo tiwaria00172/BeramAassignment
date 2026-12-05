@@ -1,414 +1,548 @@
 /**
- * Main application coordinator for BeRAM Road Damage Detection System.
+ * Main BeRAM v2 coordinator: 6-section navigation, live >=5 FPS pipeline,
+ * multi-frame tracking, automatic registration, manual upload, and persistent settings.
  */
 
-import { fetchHealth, predictDamage, submitDamageReport } from "./api.js";
+import {
+  createManualReport,
+  fetchHealth,
+  fetchModelInfo,
+  liveDetectFrame,
+  predictImage,
+  registerLiveDamage,
+} from "./api.js";
 import { CameraController } from "./camera.js";
 import { DashboardController } from "./dashboard.js";
-import { GeoController } from "./geo.js";
+import { GeoTracker } from "./geo.js";
+import { FrameObjectTracker } from "./live_tracker.js";
+
+const SETTINGS_STORAGE_KEY = "beram_v2_settings";
+
+function loadSettings() {
+  const defaults = {
+    confThreshold: 0.25,
+    confirmFrames: 3,
+    autoRegister: true,
+    liveImgSize: 480,
+    jpegQuality: 0.72,
+    duplicateRadiusM: 15,
+    duplicateWindowS: 120,
+  };
+  try {
+    const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
+    return raw ? { ...defaults, ...JSON.parse(raw) } : defaults;
+  } catch {
+    return defaults;
+  }
+}
+
+const settings = loadSettings();
 
 const state = {
-  currentImageBlob: null,
-  currentOriginalUrl: null,
-  currentAnnotatedBase64: null,
-  showingAnnotated: true,
-  liveDetectEnabled: true,
-  liveLoopRunning: false,
-  liveSessionToken: 0,
+  scanning: false,
+  paused: false,
+  sessionToken: 0,
+  loopActive: false,
+  sessionUniqueCount: 0,
+  sessionDuplicateCount: 0,
+  frameTimestamps: [],
+  manualBlob: null,
+  manualPreviewUrl: null,
+  manualAnnotatedB64: null,
+  manualShowingMask: true,
 };
 
-const healthBadge = document.getElementById("healthBadge");
-const tabButtons = document.querySelectorAll(".tab-btn");
-const tabPanels = document.querySelectorAll(".tab-panel");
-
-const startCameraBtn = document.getElementById("startCameraBtn");
-const toggleLiveBtn = document.getElementById("toggleLiveBtn");
-const captureBtn = document.getElementById("captureBtn");
-const stopCameraBtn = document.getElementById("stopCameraBtn");
-const fileInput = document.getElementById("fileInput");
-const confSlider = document.getElementById("confSlider");
-const confValue = document.getElementById("confValue");
-const reanalyzeBtn = document.getElementById("reanalyzeBtn");
-
-const viewSegmentedBtn = document.getElementById("viewSegmentedBtn");
-const viewOriginalBtn = document.getElementById("viewOriginalBtn");
-const resultImage = document.getElementById("resultImage");
-const resultPlaceholder = document.getElementById("resultPlaceholder");
-const predictionSummary = document.getElementById("predictionSummary");
-const predPotholeCount = document.getElementById("predPotholeCount");
-const predCrackCount = document.getElementById("predCrackCount");
-const predTimeMs = document.getElementById("predTimeMs");
-const detectionList = document.getElementById("detectionList");
-
-const getGpsBtn = document.getElementById("getGpsBtn");
-const notesInput = document.getElementById("notesInput");
-const submitReportBtn = document.getElementById("submitReportBtn");
-const submitFeedback = document.getElementById("submitFeedback");
-
-const filterChips = document.querySelectorAll(".filter-chip");
-const refreshDashboardBtn = document.getElementById("refreshDashboardBtn");
+const tracker = new FrameObjectTracker({ maxMissingFrames: 6 });
+const dashboard = new DashboardController();
 
 const camera = new CameraController({
   videoEl: document.getElementById("cameraVideo"),
   canvasEl: document.getElementById("captureCanvas"),
   overlayCanvasEl: document.getElementById("liveOverlayCanvas"),
-  hudEl: document.getElementById("liveHudBadge"),
-  previewEl: document.getElementById("capturedPreview"),
+  previewEl: null,
   placeholderEl: document.getElementById("cameraPlaceholder"),
-  statusEl: document.getElementById("cameraStatus"),
+  statusEl: document.getElementById("liveScanStatus"),
 });
 
-const geo = new GeoController({
-  statusEl: document.getElementById("gpsStatus"),
-  accuracyEl: document.getElementById("gpsAccuracy"),
-  latInput: document.getElementById("latInput"),
-  lngInput: document.getElementById("lngInput"),
+const geo = new GeoTracker({
+  headerBadgeEl: document.getElementById("headerGpsBadge"),
+  liveCoordsEl: document.getElementById("liveGpsDisplay"),
+  manualLatEl: document.getElementById("manualLatInput"),
+  manualLngEl: document.getElementById("manualLngInput"),
+  manualStatusEl: document.getElementById("manualGpsStatus"),
 });
 
-const dashboard = new DashboardController({
-  kpiTotalEl: document.getElementById("kpiTotalReports"),
-  kpiPotholesEl: document.getElementById("kpiPotholes"),
-  kpiCracksEl: document.getElementById("kpiCracks"),
-  kpiGeotaggedEl: document.getElementById("kpiGeotagged"),
-  reportsCountEl: document.getElementById("reportsCountLabel"),
-  reportsGridEl: document.getElementById("reportsGrid"),
-  mapEl: document.getElementById("damageMap"),
-  mapFallbackEl: document.getElementById("mapFallback"),
-});
+// UI references
+const navButtons = document.querySelectorAll(".nav-tab");
+const sections = document.querySelectorAll(".app-section");
+const healthBadge = document.getElementById("headerHealthBadge");
 
-function setFeedback(message, tone = "") {
-  submitFeedback.textContent = message;
-  submitFeedback.className = `feedback-text ${tone}`.trim();
-}
+const startScanBtn = document.getElementById("startScanBtn");
+const pauseScanBtn = document.getElementById("pauseScanBtn");
+const stopScanBtn = document.getElementById("stopScanBtn");
+const autoRegToggle = document.getElementById("autoRegToggle");
+const autoRegStatusText = document.getElementById("autoRegStatusText");
+const liveConfSlider = document.getElementById("liveConfSlider");
+const liveConfValue = document.getElementById("liveConfValue");
+const liveConfirmFramesSelect = document.getElementById("liveConfirmFramesSelect");
 
-function updateResultView() {
-  if (!state.currentOriginalUrl && !state.currentAnnotatedBase64) return;
-  resultPlaceholder.classList.add("hidden");
-  resultImage.classList.remove("hidden");
+const metricFps = document.getElementById("metricFps");
+const metricLatency = document.getElementById("metricLatency");
+const metricE2E = document.getElementById("metricE2E");
+const metricUniqueSession = document.getElementById("metricUniqueSession");
+const metricDuplicates = document.getElementById("metricDuplicates");
+const liveToastFeed = document.getElementById("liveToastFeed");
+const liveDetectionsList = document.getElementById("liveDetectionsList");
 
-  if (state.showingAnnotated && state.currentAnnotatedBase64) {
-    resultImage.src = state.currentAnnotatedBase64;
-    viewSegmentedBtn.classList.add("active");
-    viewOriginalBtn.classList.remove("active");
-  } else if (state.currentOriginalUrl) {
-    resultImage.src = state.currentOriginalUrl;
-    viewOriginalBtn.classList.add("active");
-    viewSegmentedBtn.classList.remove("active");
+// Manual upload elements
+const manualFileInput = document.getElementById("manualFileInput");
+const manualConfSlider = document.getElementById("manualConfSlider");
+const manualConfValue = document.getElementById("manualConfValue");
+const manualAnalyzeBtn = document.getElementById("manualAnalyzeBtn");
+const manualSubmitBtn = document.getElementById("manualSubmitBtn");
+const manualGetGpsBtn = document.getElementById("manualGetGpsBtn");
+const manualNotesInput = document.getElementById("manualNotesInput");
+const manualPreviewImg = document.getElementById("manualPreviewImg");
+const manualPlaceholder = document.getElementById("manualPlaceholder");
+const manualViewMaskBtn = document.getElementById("manualViewMaskBtn");
+const manualViewOrigBtn = document.getElementById("manualViewOrigBtn");
+const manualResultSummary = document.getElementById("manualResultSummary");
+const manualFeedback = document.getElementById("manualFeedback");
+
+function pushToast(message, tone = "info") {
+  const item = document.createElement("div");
+  item.className = `toast-item toast-${tone}`;
+  const time = new Date().toLocaleTimeString();
+  item.textContent = `[${time}] ${message}`;
+  liveToastFeed.prepend(item);
+  while (liveToastFeed.children.length > 8) {
+    liveToastFeed.removeChild(liveToastFeed.lastChild);
   }
 }
 
-function renderDetections(data) {
-  state.currentAnnotatedBase64 = data.annotated_image_base64;
-  state.showingAnnotated = true;
-  viewSegmentedBtn.disabled = false;
-  viewOriginalBtn.disabled = false;
-  updateResultView();
+function updateAutoRegUI() {
+  autoRegToggle.checked = settings.autoRegister;
+  autoRegStatusText.textContent = settings.autoRegister ? "Auto-Register: ON" : "Auto-Register: OFF";
+  autoRegStatusText.className = `status-pill ${settings.autoRegister ? "status-ok" : ""}`.trim();
+}
 
-  predictionSummary.classList.remove("hidden");
-  predPotholeCount.textContent = String(data.pothole_count);
-  predCrackCount.textContent = String(data.crack_count);
-  predTimeMs.textContent = `${data.inference_time_ms} ms`;
+function syncSettingsControls() {
+  liveConfSlider.value = String(settings.confThreshold);
+  liveConfValue.textContent = settings.confThreshold.toFixed(2);
+  liveConfirmFramesSelect.value = String(settings.confirmFrames);
+  manualConfSlider.value = String(settings.confThreshold);
+  manualConfValue.textContent = settings.confThreshold.toFixed(2);
+  updateAutoRegUI();
 
-  detectionList.innerHTML = "";
-  if (!data.detections.length) {
-    const empty = document.createElement("div");
-    empty.className = "detection-item";
-    empty.textContent = "No potholes or cracks detected above the current confidence threshold.";
-    detectionList.appendChild(empty);
+  document.getElementById("setConfInput").value = String(settings.confThreshold);
+  document.getElementById("setConfirmInput").value = String(settings.confirmFrames);
+  document.getElementById("setAutoRegInput").checked = settings.autoRegister;
+  document.getElementById("setImgSizeInput").value = String(settings.liveImgSize);
+  document.getElementById("setJpegQualityInput").value = String(settings.jpegQuality);
+  document.getElementById("setDupRadiusInput").value = String(settings.duplicateRadiusM);
+  document.getElementById("setDupWindowInput").value = String(settings.duplicateWindowS);
+}
+
+function computeMeasuredFps(nowMs) {
+  state.frameTimestamps.push(nowMs);
+  // Keep trailing 2.5 seconds of real completed frames
+  while (state.frameTimestamps.length > 1 && nowMs - state.frameTimestamps[0] > 2500) {
+    state.frameTimestamps.shift();
+  }
+  if (state.frameTimestamps.length < 2) return 0;
+  const elapsedSec = (state.frameTimestamps[state.frameTimestamps.length - 1] - state.frameTimestamps[0]) / 1000;
+  return elapsedSec > 0 ? (state.frameTimestamps.length - 1) / elapsedSec : 0;
+}
+
+function renderLiveDetectionsPanel(enriched) {
+  liveDetectionsList.innerHTML = "";
+  if (!enriched.length) {
+    liveDetectionsList.innerHTML = `<div class="muted-note">Scanning road surface — no detections in current frame.</div>`;
     return;
   }
-
-  data.detections.forEach((det, index) => {
-    const item = document.createElement("div");
-    item.className = "detection-item";
-
-    const left = document.createElement("div");
-    const badge = document.createElement("span");
-    badge.className = det.class_name === "pothole" ? "badge badge-pothole" : "badge badge-crack";
-    badge.textContent = `#${index + 1} ${det.class_name}`;
-    left.appendChild(badge);
-
-    const right = document.createElement("div");
-    right.className = "muted-note";
-    right.textContent = `Conf ${(det.confidence * 100).toFixed(1)}% · Mask ${det.mask_coverage_pct}% (${det.mask_polygon.length} pts)`;
-
-    item.append(left, right);
-    detectionList.appendChild(item);
+  enriched.forEach((det) => {
+    const row = document.createElement("div");
+    row.className = "detection-row";
+    const statusText = det.registered
+      ? `Registered (#${det.trackRef.reportId})`
+      : det.confirmed
+        ? "Confirming..."
+        : `Track #T${det.trackId} (${det.hits}/${settings.confirmFrames} frames)`;
+    row.innerHTML = `
+      <span class="badge ${det.class_name === "pothole" ? "badge-pothole" : "badge-crack"}">
+        #T${det.trackId} ${det.class_name} ${(det.confidence * 100).toFixed(0)}%
+      </span>
+      <span class="muted-note">${statusText} · Mask ${det.mask_coverage_pct}%</span>
+    `;
+    liveDetectionsList.appendChild(row);
   });
 }
 
-async function analyzeCurrentImage() {
-  if (!state.currentImageBlob) return;
-  const conf = Number(confSlider.value);
-  setFeedback("Running YOLOv8 segmentation...", "");
-  reanalyzeBtn.disabled = true;
-  submitReportBtn.disabled = true;
+async function handleAutoRegistration(blob, enrichedDetections) {
+  if (!settings.autoRegister) return;
+  const coords = geo.getLiveCoordinates();
 
-  try {
-    const data = await predictDamage(state.currentImageBlob, conf);
-    renderDetections(data);
-    submitReportBtn.disabled = false;
-    setFeedback("Segmentation complete. Attach GPS (optional) and submit report.", "success");
-  } catch (err) {
-    setFeedback(err.message || "Prediction failed.", "error");
-  } finally {
-    reanalyzeBtn.disabled = false;
+  // Trigger registration/update for confirmed tracks sequentially without overlapping calls per track.
+  for (const det of enrichedDetections) {
+    const track = det.trackRef;
+    if (!det.confirmed || track.registering) continue;
+
+    const needsInitialRegister = !track.registered;
+    const needsObservationSync =
+      track.registered && tracker.frameIndex - track.lastRegisteredFrame >= 8;
+
+    if (!needsInitialRegister && !needsObservationSync) continue;
+
+    track.registering = true;
+    // Fire registration without blocking the live frame inference loop, while guarding track.registering.
+    registerLiveDamage({
+      imageBlob: blob,
+      latitude: coords.latitude,
+      longitude: coords.longitude,
+      gpsAccuracyM: coords.gpsAccuracyM,
+      locationSource: coords.locationSource,
+      trackKey: track.trackKey,
+      damageType: det.class_name,
+      conf: settings.confThreshold,
+      duplicateRadiusM: settings.duplicateRadiusM,
+      duplicateWindowS: settings.duplicateWindowS,
+    })
+      .then((res) => {
+        track.registered = true;
+        track.lastRegisteredFrame = tracker.frameIndex;
+        track.reportId = res.report.id;
+
+        if (res.action === "created") {
+          state.sessionUniqueCount += 1;
+          metricUniqueSession.textContent = String(state.sessionUniqueCount);
+          const locNote = res.report.location_status === "awaiting_location" ? " (Awaiting Location)" : "";
+          pushToast(
+            `Registered Report #${res.report.id}: ${res.report.damage_type} (${(res.report.confidence * 100).toFixed(0)}%)${locNote}`,
+            "success"
+          );
+        } else {
+          state.sessionDuplicateCount += 1;
+          metricDuplicates.textContent = String(state.sessionDuplicateCount);
+          pushToast(
+            `Duplicate prevented: updated Report #${res.report.id} (obs #${res.report.observation_count})`,
+            "info"
+          );
+        }
+      })
+      .catch((err) => {
+        pushToast(`Auto-register skipped: ${err.message}`, "error");
+      })
+      .finally(() => {
+        track.registering = false;
+      });
   }
 }
 
-function setCapturedImage(blob, previewUrl) {
-  if (state.currentOriginalUrl) {
-    URL.revokeObjectURL(state.currentOriginalUrl);
-  }
-  state.currentImageBlob = blob;
-  state.currentOriginalUrl = previewUrl;
-  reanalyzeBtn.disabled = false;
-  submitReportBtn.disabled = false;
-}
-
-function updateLiveButtonUI() {
-  toggleLiveBtn.textContent = state.liveDetectEnabled ? "Live Detect: ON" : "Live Detect: PAUSED";
-  toggleLiveBtn.classList.toggle("btn-primary", state.liveDetectEnabled);
-  toggleLiveBtn.classList.toggle("btn-secondary", !state.liveDetectEnabled);
-}
-
-function stopCameraUI() {
-  state.liveSessionToken += 1;
-  state.liveLoopRunning = false;
-  camera.stop();
-  captureBtn.disabled = true;
-  stopCameraBtn.classList.add("hidden");
-  toggleLiveBtn.classList.add("hidden");
-}
-
-async function runLiveDetectionLoop(sessionToken) {
-  if (state.liveLoopRunning) return;
-  state.liveLoopRunning = true;
+async function runLiveScanningLoop(token) {
+  if (state.loopActive) return;
+  state.loopActive = true;
 
   try {
-    while (
-      camera.isStreaming &&
-      state.liveDetectEnabled &&
-      sessionToken === state.liveSessionToken
-    ) {
+    while (state.scanning && !state.paused && camera.isStreaming && token === state.sessionToken) {
       const frameStart = performance.now();
       try {
         const { blob } = await camera.captureFrameBlob({
-          maxDimension: 640,
-          quality: 0.78,
-          updatePreview: false,
+          maxDimension: settings.liveImgSize,
+          quality: settings.jpegQuality,
         });
 
-        if (!camera.isStreaming || !state.liveDetectEnabled || sessionToken !== state.liveSessionToken) {
-          break;
-        }
+        if (!state.scanning || state.paused || token !== state.sessionToken) break;
 
-        const conf = Number(confSlider.value);
-        const data = await predictDamage(blob, conf);
+        const data = await liveDetectFrame(blob, {
+          conf: settings.confThreshold,
+          imgsz: settings.liveImgSize,
+        });
 
-        if (!camera.isStreaming || !state.liveDetectEnabled || sessionToken !== state.liveSessionToken) {
-          break;
-        }
+        if (!state.scanning || state.paused || token !== state.sessionToken) break;
 
-        // Keep latest frame available for instant report submission even during live mode.
-        if (state.currentOriginalUrl) {
-          URL.revokeObjectURL(state.currentOriginalUrl);
-        }
-        state.currentImageBlob = blob;
-        state.currentOriginalUrl = URL.createObjectURL(blob);
-        submitReportBtn.disabled = false;
-        reanalyzeBtn.disabled = false;
-
-        camera.drawLiveSegmentation(data.detections, data.image_width, data.image_height);
-        renderDetections(data);
-
-        const roundTripMs = Math.round(performance.now() - frameStart);
-        camera.setHudText(
-          `LIVE · ${data.pothole_count} pothole · ${data.crack_count} crack · ${roundTripMs} ms`
+        const enriched = tracker.update(
+          data.detections,
+          data.image_width,
+          data.image_height,
+          settings.confirmFrames
         );
+
+        camera.drawLiveSegmentation(enriched, data.image_width, data.image_height);
+        renderLiveDetectionsPanel(enriched);
+
+        const nowMs = performance.now();
+        const e2eMs = Math.round(nowMs - frameStart);
+        const fps = computeMeasuredFps(nowMs);
+        metricFps.textContent = fps > 0 ? fps.toFixed(1) : "-";
+        metricLatency.textContent = `${data.inference_time_ms.toFixed(0)} ms`;
+        metricE2E.textContent = `${e2eMs} ms`;
+
+        handleAutoRegistration(blob, enriched);
       } catch (err) {
-        camera.setHudText(`Live detect retrying... (${err.message || "error"})`);
-        await new Promise((r) => setTimeout(r, 400));
+        pushToast(`Frame error: ${err.message}`, "error");
+        await new Promise((r) => setTimeout(r, 350));
       }
 
-      // Small yield so UI interactions remain responsive on mobile browsers.
-      await new Promise((r) => setTimeout(r, 80));
+      // Micro-yield so UI buttons remain responsive on mobile
+      await new Promise((r) => setTimeout(r, 10));
     }
   } finally {
-    state.liveLoopRunning = false;
+    state.loopActive = false;
   }
 }
 
-async function checkBackendHealth() {
+async function startScanning() {
+  try {
+    await camera.start();
+    // Request GPS permission automatically alongside scanning (non-fatal if denied).
+    geo.startWatching().catch((err) => pushToast(err.message, "info"));
+
+    tracker.reset();
+    state.frameTimestamps = [];
+    state.scanning = true;
+    state.paused = false;
+    state.sessionToken += 1;
+
+    startScanBtn.disabled = true;
+    pauseScanBtn.disabled = false;
+    stopScanBtn.disabled = false;
+    pauseScanBtn.textContent = "Pause Scanning";
+    pushToast("Live road scanning started.", "info");
+    runLiveScanningLoop(state.sessionToken);
+  } catch (err) {
+    pushToast(err.message, "error");
+  }
+}
+
+function stopScanning() {
+  state.scanning = false;
+  state.paused = false;
+  state.sessionToken += 1;
+  camera.stop();
+  geo.stopWatching();
+  metricFps.textContent = "0.0";
+  startScanBtn.disabled = false;
+  pauseScanBtn.disabled = true;
+  stopScanBtn.disabled = true;
+  pauseScanBtn.textContent = "Pause Scanning";
+  pushToast("Live scanning stopped.", "info");
+}
+
+function togglePauseScanning() {
+  if (!state.scanning) return;
+  state.paused = !state.paused;
+  if (state.paused) {
+    state.sessionToken += 1;
+    camera.setStatus("Paused");
+    camera.clearOverlay();
+    pauseScanBtn.textContent = "Resume Scanning";
+    pushToast("Scanning paused.", "info");
+  } else {
+    state.frameTimestamps = [];
+    state.sessionToken += 1;
+    camera.setStatus("Scanning Live");
+    pauseScanBtn.textContent = "Pause Scanning";
+    runLiveScanningLoop(state.sessionToken);
+  }
+}
+
+// Navigation across 6 sections
+async function switchSection(sectionName) {
+  navButtons.forEach((btn) => btn.classList.toggle("active", btn.dataset.section === sectionName));
+  sections.forEach((sec) => sec.classList.toggle("active", sec.id === `section-${sectionName}`));
+
+  if (sectionName === "overview") await dashboard.refreshOverview();
+  if (sectionName === "reports") await dashboard.refreshReportsTable();
+  if (sectionName === "map") await dashboard.refreshMap();
+  if (sectionName === "analytics") await dashboard.refreshAnalytics();
+  if (sectionName === "settings") await loadModelInfoPanel();
+}
+
+async function loadModelInfoPanel() {
+  try {
+    const info = await fetchModelInfo();
+    document.getElementById("modelInfoJson").textContent = JSON.stringify(info, null, 2);
+  } catch (err) {
+    document.getElementById("modelInfoJson").textContent = `Unable to load model info: ${err.message}`;
+  }
+}
+
+async function checkSystemHealth() {
   try {
     const health = await fetchHealth();
     if (health.status === "ok" && health.model_loaded) {
-      healthBadge.textContent = `Model ready (${Object.values(health.classes).join(", ")})`;
+      healthBadge.textContent = `Model Ready · ${Object.values(health.classes).join(", ")}`;
       healthBadge.className = "status-pill status-ok";
     } else {
-      healthBadge.textContent = "Model degraded";
+      healthBadge.textContent = "Model Degraded";
       healthBadge.className = "status-pill status-error";
     }
   } catch {
-    healthBadge.textContent = "Backend offline";
+    healthBadge.textContent = "Backend Offline";
     healthBadge.className = "status-pill status-error";
   }
 }
 
-// Tab switching
-tabButtons.forEach((btn) => {
-  btn.addEventListener("click", async () => {
-    const target = btn.dataset.tab;
-    tabButtons.forEach((b) => b.classList.toggle("active", b === btn));
-    tabPanels.forEach((panel) => panel.classList.toggle("active", panel.id === `tab-${target}`));
-
-    if (target === "dashboard") {
-      dashboard.initMap();
-      await dashboard.refresh();
-    }
-  });
+// Wire events
+navButtons.forEach((btn) => {
+  btn.addEventListener("click", () => switchSection(btn.dataset.section));
 });
 
-// Camera & File controls
-startCameraBtn.addEventListener("click", async () => {
-  try {
-    await camera.start();
-    state.liveDetectEnabled = true;
-    state.liveSessionToken += 1;
-    updateLiveButtonUI();
-    captureBtn.disabled = false;
-    stopCameraBtn.classList.remove("hidden");
-    toggleLiveBtn.classList.remove("hidden");
-    camera.setStatus("Live detection active");
-    camera.setHudText("LIVE · Starting segmentation...");
-    setFeedback("Live camera segmentation running. Point at road surface or freeze a frame to submit.", "");
-    runLiveDetectionLoop(state.liveSessionToken);
-  } catch (err) {
-    setFeedback(err.message, "error");
-  }
+document.getElementById("quickStartLiveBtn")?.addEventListener("click", async () => {
+  await switchSection("live");
+  if (!state.scanning) startScanning();
 });
 
-toggleLiveBtn.addEventListener("click", () => {
-  state.liveDetectEnabled = !state.liveDetectEnabled;
-  updateLiveButtonUI();
-  if (state.liveDetectEnabled && camera.isStreaming) {
-    state.liveSessionToken += 1;
-    camera.setStatus("Live detection active");
-    camera.setHudText("LIVE · Resuming...");
-    runLiveDetectionLoop(state.liveSessionToken);
-  } else {
-    state.liveSessionToken += 1;
-    camera.clearOverlay();
-    camera.setStatus("Camera live (detection paused)");
-    camera.setHudText("LIVE PAUSED");
-  }
+startScanBtn.addEventListener("click", startScanning);
+pauseScanBtn.addEventListener("click", togglePauseScanning);
+stopScanBtn.addEventListener("click", stopScanning);
+
+autoRegToggle.addEventListener("change", () => {
+  settings.autoRegister = autoRegToggle.checked;
+  updateAutoRegUI();
+  localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings));
 });
 
-stopCameraBtn.addEventListener("click", () => {
-  stopCameraUI();
+liveConfSlider.addEventListener("input", () => {
+  settings.confThreshold = Number(liveConfSlider.value);
+  liveConfValue.textContent = settings.confThreshold.toFixed(2);
 });
 
-captureBtn.addEventListener("click", async () => {
-  try {
-    const { blob, previewUrl } = await camera.captureFrameBlob({
-      maxDimension: 1280,
-      quality: 0.92,
-      updatePreview: true,
-    });
-    stopCameraUI();
-    setCapturedImage(blob, previewUrl);
-    await analyzeCurrentImage();
-  } catch (err) {
-    setFeedback(err.message, "error");
-  }
+liveConfirmFramesSelect.addEventListener("change", () => {
+  settings.confirmFrames = Number(liveConfirmFramesSelect.value);
 });
 
-fileInput.addEventListener("change", async (event) => {
-  const file = event.target.files?.[0];
+// Manual Upload workflow
+manualFileInput.addEventListener("change", async (e) => {
+  const file = e.target.files?.[0];
   if (!file) return;
-  if (camera.isStreaming) {
-    stopCameraUI();
-  }
-  const previewUrl = URL.createObjectURL(file);
-  camera.showPreviewUrl(previewUrl);
-  camera.setStatus(`Loaded: ${file.name}`);
-  setCapturedImage(file, previewUrl);
-  await analyzeCurrentImage();
-  fileInput.value = "";
+  if (state.manualPreviewUrl) URL.revokeObjectURL(state.manualPreviewUrl);
+  state.manualBlob = file;
+  state.manualPreviewUrl = URL.createObjectURL(file);
+  state.manualAnnotatedB64 = null;
+  state.manualShowingMask = false;
+
+  manualPlaceholder.classList.add("hidden");
+  manualPreviewImg.src = state.manualPreviewUrl;
+  manualPreviewImg.classList.remove("hidden");
+  manualAnalyzeBtn.disabled = false;
+  manualSubmitBtn.disabled = false;
+  await runManualPrediction();
+  manualFileInput.value = "";
 });
 
-confSlider.addEventListener("input", () => {
-  confValue.textContent = Number(confSlider.value).toFixed(2);
+manualConfSlider.addEventListener("input", () => {
+  manualConfValue.textContent = Number(manualConfSlider.value).toFixed(2);
 });
 
-reanalyzeBtn.addEventListener("click", analyzeCurrentImage);
-
-viewSegmentedBtn.addEventListener("click", () => {
-  state.showingAnnotated = true;
-  updateResultView();
-});
-
-viewOriginalBtn.addEventListener("click", () => {
-  state.showingAnnotated = false;
-  updateResultView();
-});
-
-// GPS & Report submission
-getGpsBtn.addEventListener("click", async () => {
+async function runManualPrediction() {
+  if (!state.manualBlob) return;
+  manualFeedback.textContent = "Running YOLOv8 segmentation...";
+  manualAnalyzeBtn.disabled = true;
   try {
-    await geo.requestLocation();
+    const res = await predictImage(state.manualBlob, {
+      conf: Number(manualConfSlider.value),
+      imgsz: 640,
+    });
+    state.manualAnnotatedB64 = res.annotated_image_base64;
+    state.manualShowingMask = true;
+    manualPreviewImg.src = state.manualAnnotatedB64;
+    manualViewMaskBtn.disabled = false;
+    manualViewOrigBtn.disabled = false;
+    manualResultSummary.textContent =
+      `Detected ${res.pothole_count} pothole(s), ${res.crack_count} crack(s) in ${res.inference_time_ms} ms.`;
+    manualFeedback.textContent = "Segmentation ready. Submit report to save to database.";
   } catch (err) {
-    setFeedback(err.message, "error");
+    manualFeedback.textContent = err.message;
+  } finally {
+    manualAnalyzeBtn.disabled = false;
+  }
+}
+
+manualAnalyzeBtn.addEventListener("click", runManualPrediction);
+
+manualViewMaskBtn.addEventListener("click", () => {
+  if (!state.manualAnnotatedB64) return;
+  state.manualShowingMask = true;
+  manualPreviewImg.src = state.manualAnnotatedB64;
+  manualViewMaskBtn.classList.add("active");
+  manualViewOrigBtn.classList.remove("active");
+});
+
+manualViewOrigBtn.addEventListener("click", () => {
+  if (!state.manualPreviewUrl) return;
+  state.manualShowingMask = false;
+  manualPreviewImg.src = state.manualPreviewUrl;
+  manualViewOrigBtn.classList.add("active");
+  manualViewMaskBtn.classList.remove("active");
+});
+
+manualGetGpsBtn.addEventListener("click", async () => {
+  try {
+    await geo.startWatching();
+  } catch (err) {
+    manualFeedback.textContent = err.message;
   }
 });
 
-submitReportBtn.addEventListener("click", async () => {
-  if (!state.currentImageBlob) {
-    setFeedback("Capture or upload a road image first.", "error");
-    return;
-  }
-
+manualSubmitBtn.addEventListener("click", async () => {
+  if (!state.manualBlob) return;
   let coords;
   try {
-    coords = geo.getCoordinates();
+    coords = geo.getManualCoordinates();
   } catch (err) {
-    setFeedback(err.message, "error");
+    manualFeedback.textContent = err.message;
     return;
   }
 
-  submitReportBtn.disabled = true;
-  setFeedback("Saving report and segmentation masks...", "");
-
+  manualSubmitBtn.disabled = true;
+  manualFeedback.textContent = "Submitting report to database...";
   try {
-    const report = await submitDamageReport({
-      imageBlob: state.currentImageBlob,
+    const report = await createManualReport({
+      imageBlob: state.manualBlob,
       latitude: coords.latitude,
       longitude: coords.longitude,
+      gpsAccuracyM: coords.gpsAccuracyM,
       locationSource: coords.locationSource,
-      notes: notesInput.value.trim(),
-      conf: Number(confSlider.value),
+      notes: manualNotesInput.value.trim(),
+      conf: Number(manualConfSlider.value),
     });
-    notesInput.value = "";
-    setFeedback(
-      `Report #${report.id} saved (${report.pothole_count} pothole, ${report.crack_count} crack).`,
-      "success"
-    );
+    manualNotesInput.value = "";
+    manualFeedback.textContent =
+      `Saved Report #${report.id} (${report.damage_type}, ${report.location_status}).`;
+    dashboard.refreshOverview();
   } catch (err) {
-    setFeedback(err.message || "Failed to submit report.", "error");
+    manualFeedback.textContent = err.message;
   } finally {
-    submitReportBtn.disabled = false;
+    manualSubmitBtn.disabled = false;
   }
 });
 
-// Dashboard filters
-filterChips.forEach((chip) => {
-  chip.addEventListener("click", async () => {
-    filterChips.forEach((c) => c.classList.toggle("active", c === chip));
-    await dashboard.refresh(chip.dataset.filter || "all");
-  });
+// Reports & Map filter events
+["repTypeFilter", "repStatusFilter", "repSourceFilter", "repSortBy", "repSortDir"].forEach((id) => {
+  document.getElementById(id)?.addEventListener("change", () => dashboard.refreshReportsTable());
+});
+document.getElementById("repSearchBtn")?.addEventListener("click", () => dashboard.refreshReportsTable());
+document.getElementById("repRefreshBtn")?.addEventListener("click", () => dashboard.refreshReportsTable());
+document.getElementById("mapApplyBtn")?.addEventListener("click", () => dashboard.refreshMap());
+document.getElementById("overviewRefreshBtn")?.addEventListener("click", () => dashboard.refreshOverview());
+document.getElementById("analyticsRefreshBtn")?.addEventListener("click", () => dashboard.refreshAnalytics());
+
+// Settings save
+document.getElementById("saveSettingsBtn")?.addEventListener("click", () => {
+  settings.confThreshold = Number(document.getElementById("setConfInput").value);
+  settings.confirmFrames = Number(document.getElementById("setConfirmInput").value);
+  settings.autoRegister = document.getElementById("setAutoRegInput").checked;
+  settings.liveImgSize = Number(document.getElementById("setImgSizeInput").value);
+  settings.jpegQuality = Number(document.getElementById("setJpegQualityInput").value);
+  settings.duplicateRadiusM = Number(document.getElementById("setDupRadiusInput").value);
+  settings.duplicateWindowS = Number(document.getElementById("setDupWindowInput").value);
+  localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings));
+  syncSettingsControls();
+  document.getElementById("settingsSaveMsg").textContent = "Settings saved.";
 });
 
-refreshDashboardBtn.addEventListener("click", () => dashboard.refresh());
-
 // Initialize app
-checkBackendHealth();
+syncSettingsControls();
+checkSystemHealth();
+dashboard.refreshOverview();

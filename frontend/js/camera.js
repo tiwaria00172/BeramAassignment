@@ -1,5 +1,5 @@
 /**
- * Live WebRTC camera acquisition, real-time segmentation mask overlay, and file-upload capture.
+ * Live WebRTC camera acquisition, real-time segmentation overlay, and frame capture.
  */
 
 const CLASS_COLORS = {
@@ -8,11 +8,10 @@ const CLASS_COLORS = {
 };
 
 export class CameraController {
-  constructor({ videoEl, canvasEl, overlayCanvasEl, hudEl, previewEl, placeholderEl, statusEl }) {
+  constructor({ videoEl, canvasEl, overlayCanvasEl, previewEl, placeholderEl, statusEl }) {
     this.videoEl = videoEl;
     this.canvasEl = canvasEl;
     this.overlayCanvasEl = overlayCanvasEl;
-    this.hudEl = hudEl;
     this.previewEl = previewEl;
     this.placeholderEl = placeholderEl;
     this.statusEl = statusEl;
@@ -26,7 +25,7 @@ export class CameraController {
   async start() {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       throw new Error(
-        "Camera streaming is unavailable in this browser context. Use Upload / Phone Photo instead."
+        "Live camera streaming requires HTTPS or localhost. Use Manual Upload below if on plain HTTP."
       );
     }
 
@@ -45,21 +44,20 @@ export class CameraController {
       this.stream = await navigator.mediaDevices.getUserMedia(constraints);
     } catch (err) {
       const reason = err?.name === "NotAllowedError"
-        ? "Camera permission was denied."
+        ? "Camera permission denied."
         : "Unable to access camera device.";
       this.setStatus(reason);
-      throw new Error(`${reason} You can still use Upload / Phone Photo.`);
+      throw new Error(`${reason} You can still use Manual Image Upload.`);
     }
 
     this.videoEl.srcObject = this.stream;
     await this.videoEl.play();
-    this.previewEl.classList.add("hidden");
+    this.previewEl?.classList.add("hidden");
     this.placeholderEl.classList.add("hidden");
     this.videoEl.classList.remove("hidden");
     this.overlayCanvasEl.classList.remove("hidden");
-    this.hudEl.classList.remove("hidden");
     this.clearOverlay();
-    this.setStatus("Camera live");
+    this.setStatus("Scanning Live");
   }
 
   stop() {
@@ -70,15 +68,14 @@ export class CameraController {
     this.videoEl.srcObject = null;
     this.videoEl.classList.add("hidden");
     this.overlayCanvasEl.classList.add("hidden");
-    this.hudEl.classList.add("hidden");
     this.clearOverlay();
-    if (this.previewEl.classList.contains("hidden")) {
+    if (!this.previewEl || this.previewEl.classList.contains("hidden")) {
       this.placeholderEl.classList.remove("hidden");
     }
-    this.setStatus("Camera stopped");
+    this.setStatus("Idle");
   }
 
-  async captureFrameBlob({ maxDimension = 1280, quality = 0.9, updatePreview = true } = {}) {
+  async captureFrameBlob({ maxDimension = 480, quality = 0.72 } = {}) {
     if (!this.stream || this.videoEl.readyState < 2) {
       throw new Error("Camera stream is not ready yet.");
     }
@@ -101,13 +98,7 @@ export class CameraController {
     if (!blob) {
       throw new Error("Failed to capture frame from camera.");
     }
-
-    let previewUrl = null;
-    if (updatePreview) {
-      previewUrl = URL.createObjectURL(blob);
-      this.showPreviewUrl(previewUrl);
-    }
-    return { blob, previewUrl, width, height };
+    return { blob, width, height };
   }
 
   /**
@@ -146,8 +137,8 @@ export class CameraController {
     const ctx = canvas.getContext("2d");
     ctx.clearRect(0, 0, frameWidth, frameHeight);
 
-    const lineWidth = Math.max(2, Math.round(Math.min(frameWidth, frameHeight) / 240));
-    const fontSize = Math.max(13, Math.round(Math.min(frameWidth, frameHeight) / 34));
+    const lineWidth = Math.max(2, Math.round(Math.min(frameWidth, frameHeight) / 220));
+    const fontSize = Math.max(12, Math.round(Math.min(frameWidth, frameHeight) / 30));
     ctx.font = `600 ${fontSize}px system-ui, sans-serif`;
 
     detections.forEach((det) => {
@@ -177,14 +168,16 @@ export class CameraController {
 
       if (det.bbox && det.bbox.length === 4) {
         const [x1, y1] = det.bbox;
-        const label = `${det.class_name} ${(det.confidence * 100).toFixed(0)}%`;
+        const trackTag = det.trackId ? `#T${det.trackId} ` : "";
+        const regTag = det.registered ? " [SAVED]" : det.confirmed ? " [CONF]" : "";
+        const label = `${trackTag}${det.class_name} ${(det.confidence * 100).toFixed(0)}%${regTag}`;
         const textW = ctx.measureText(label).width;
         const padX = 6;
         const boxHLabel = fontSize + 8;
         const lx = Math.max(0, Math.min(x1, frameWidth - textW - padX * 2));
         const ly = Math.max(boxHLabel, y1);
 
-        ctx.fillStyle = palette.stroke;
+        ctx.fillStyle = det.registered ? "#10b981" : palette.stroke;
         ctx.fillRect(lx, ly - boxHLabel, textW + padX * 2, boxHLabel);
         ctx.fillStyle = "#ffffff";
         ctx.fillText(label, lx + padX, ly - 5);
@@ -199,20 +192,7 @@ export class CameraController {
     }
   }
 
-  setHudText(text) {
-    this.hudEl.textContent = text;
-  }
-
-  showPreviewUrl(url) {
-    this.placeholderEl.classList.add("hidden");
-    this.videoEl.classList.add("hidden");
-    this.overlayCanvasEl.classList.add("hidden");
-    this.hudEl.classList.add("hidden");
-    this.previewEl.src = url;
-    this.previewEl.classList.remove("hidden");
-  }
-
   setStatus(text) {
-    this.statusEl.textContent = text;
+    if (this.statusEl) this.statusEl.textContent = text;
   }
 }

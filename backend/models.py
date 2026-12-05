@@ -14,7 +14,7 @@ def _utc_now() -> datetime:
 
 
 class DamageReport(Base):
-    """Persisted road damage inspection report with GPS coordinates and media paths."""
+    """Persisted road damage inspection report with GPS, tracking, and review workflow."""
 
     __tablename__ = "reports"
 
@@ -22,9 +22,26 @@ class DamageReport(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utc_now, nullable=False, index=True
     )
+    last_observed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utc_now, nullable=False, index=True
+    )
+    damage_type: Mapped[str] = mapped_column(String(32), default="none", nullable=False, index=True)
+    confidence: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
     latitude: Mapped[float | None] = mapped_column(Float, nullable=True, index=True)
     longitude: Mapped[float | None] = mapped_column(Float, nullable=True, index=True)
+    gps_accuracy_m: Mapped[float | None] = mapped_column(Float, nullable=True)
     location_source: Mapped[str] = mapped_column(String(32), default="none", nullable=False)
+    location_status: Mapped[str] = mapped_column(
+        String(32), default="awaiting_location", nullable=False, index=True
+    )
+    status: Mapped[str] = mapped_column(
+        String(32), default="Pending Review", nullable=False, index=True
+    )
+    source: Mapped[str] = mapped_column(
+        String(32), default="manual_upload", nullable=False, index=True
+    )
+    observation_count: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    track_key: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     confidence_threshold: Mapped[float] = mapped_column(Float, nullable=False)
     image_width: Mapped[int] = mapped_column(Integer, nullable=False)

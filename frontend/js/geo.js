@@ -1,91 +1,148 @@
 /**
- * Browser Geolocation API integration with manual coordinate fallback.
+ * Browser Geolocation API tracking (real coordinates only; never fabricated).
  */
 
-export class GeoController {
-  constructor({ statusEl, accuracyEl, latInput, lngInput }) {
-    this.statusEl = statusEl;
-    this.accuracyEl = accuracyEl;
-    this.latInput = latInput;
-    this.lngInput = lngInput;
+export class GeoTracker {
+  constructor({ headerBadgeEl, liveCoordsEl, manualLatEl, manualLngEl, manualStatusEl }) {
+    this.headerBadgeEl = headerBadgeEl;
+    this.liveCoordsEl = liveCoordsEl;
+    this.manualLatEl = manualLatEl;
+    this.manualLngEl = manualLngEl;
+    this.manualStatusEl = manualStatusEl;
+
+    this.watchId = null;
+    this.latitude = null;
+    this.longitude = null;
+    this.accuracyM = null;
     this.source = "none";
-
-    const markManual = () => {
-      const hasBoth = this.latInput.value.trim() !== "" && this.lngInput.value.trim() !== "";
-      this.source = hasBoth ? "manual" : "none";
-      this.statusEl.textContent = hasBoth ? "Manual coordinates" : "Location not captured";
-    };
-
-    this.latInput.addEventListener("input", markManual);
-    this.lngInput.addEventListener("input", markManual);
+    this.stateLabel = "Idle";
   }
 
-  requestLocation() {
+  startWatching() {
+    if (!navigator.geolocation) {
+      this.stateLabel = "Unavailable";
+      this._render();
+      return Promise.reject(new Error("Geolocation API is not supported by this browser."));
+    }
+
+    this.stateLabel = "Requesting...";
+    this._render();
+
     return new Promise((resolve, reject) => {
-      if (!navigator.geolocation) {
-        this.statusEl.textContent = "Geolocation unsupported";
-        this.accuracyEl.textContent = "Enter latitude and longitude manually if needed.";
-        reject(new Error("Browser Geolocation API is not supported."));
-        return;
-      }
+      let settled = false;
+      this.stopWatching();
 
-      this.statusEl.textContent = "Requesting GPS...";
-      this.accuracyEl.textContent = "Waiting for location permission...";
-
-      navigator.geolocation.getCurrentPosition(
+      this.watchId = navigator.geolocation.watchPosition(
         (pos) => {
-          const lat = Number(pos.coords.latitude.toFixed(6));
-          const lng = Number(pos.coords.longitude.toFixed(6));
-          const acc = Math.round(pos.coords.accuracy || 0);
-
-          this.latInput.value = String(lat);
-          this.lngInput.value = String(lng);
+          this.latitude = Number(pos.coords.latitude.toFixed(6));
+          this.longitude = Number(pos.coords.longitude.toFixed(6));
+          this.accuracyM = pos.coords.accuracy ? Math.round(pos.coords.accuracy) : null;
           this.source = "gps";
-          this.statusEl.textContent = "GPS locked";
-          this.accuracyEl.textContent = `Accuracy: ±${acc} m`;
-          resolve({ latitude: lat, longitude: lng, accuracy: acc });
+          this.stateLabel = "Locked";
+          if (this.manualLatEl && !this.manualLatEl.value) {
+            this.manualLatEl.value = String(this.latitude);
+            this.manualLngEl.value = String(this.longitude);
+          }
+          this._render();
+          if (!settled) {
+            settled = true;
+            resolve(this.getLiveCoordinates());
+          }
         },
         (err) => {
-          const msg = err.code === 1
-            ? "Location permission denied. Enter coordinates manually or submit without GPS."
-            : "Could not obtain GPS fix. Enter coordinates manually if available.";
-          this.statusEl.textContent = "GPS unavailable";
-          this.accuracyEl.textContent = msg;
-          reject(new Error(msg));
+          this.latitude = null;
+          this.longitude = null;
+          this.accuracyM = null;
+          this.source = "none";
+          this.stateLabel = err.code === 1 ? "Permission Denied" : "Signal Unavailable";
+          this._render();
+          if (!settled) {
+            settled = true;
+            reject(
+              new Error(
+                err.code === 1
+                  ? "GPS permission denied. Reports will be marked Awaiting Location."
+                  : "GPS signal unavailable. Reports will be marked Awaiting Location."
+              )
+            );
+          }
         },
         {
           enableHighAccuracy: true,
-          timeout: 12000,
-          maximumAge: 15000,
+          timeout: 10000,
+          maximumAge: 10000,
         }
       );
     });
   }
 
-  getCoordinates() {
-    const rawLat = this.latInput.value.trim();
-    const rawLng = this.lngInput.value.trim();
+  stopWatching() {
+    if (this.watchId !== null && navigator.geolocation) {
+      navigator.geolocation.clearWatch(this.watchId);
+      this.watchId = null;
+    }
+  }
 
+  getLiveCoordinates() {
+    if (this.latitude !== null && this.longitude !== null) {
+      return {
+        latitude: this.latitude,
+        longitude: this.longitude,
+        gpsAccuracyM: this.accuracyM,
+        locationSource: "gps",
+      };
+    }
+    return {
+      latitude: null,
+      longitude: null,
+      gpsAccuracyM: null,
+      locationSource: "none",
+    };
+  }
+
+  getManualCoordinates() {
+    const rawLat = this.manualLatEl.value.trim();
+    const rawLng = this.manualLngEl.value.trim();
     if (!rawLat && !rawLng) {
-      return { latitude: null, longitude: null, locationSource: "none" };
+      return this.getLiveCoordinates();
     }
     if (!rawLat || !rawLng) {
-      throw new Error("Please provide both latitude and longitude, or leave both blank.");
+      throw new Error("Provide both latitude and longitude, or leave both blank.");
     }
-
-    const latitude = Number(rawLat);
-    const longitude = Number(rawLng);
-    if (Number.isNaN(latitude) || latitude < -90 || latitude > 90) {
+    const lat = Number(rawLat);
+    const lng = Number(rawLng);
+    if (Number.isNaN(lat) || lat < -90 || lat > 90) {
       throw new Error("Latitude must be between -90 and 90.");
     }
-    if (Number.isNaN(longitude) || longitude < -180 || longitude > 180) {
+    if (Number.isNaN(lng) || lng < -180 || lng > 180) {
       throw new Error("Longitude must be between -180 and 180.");
     }
-
+    const isGpsMatch = this.latitude === lat && this.longitude === lng;
     return {
-      latitude,
-      longitude,
-      locationSource: this.source === "gps" ? "gps" : "manual",
+      latitude: lat,
+      longitude: lng,
+      gpsAccuracyM: isGpsMatch ? this.accuracyM : null,
+      locationSource: isGpsMatch ? "gps" : "manual",
     };
+  }
+
+  _render() {
+    const hasCoords = this.latitude !== null && this.longitude !== null;
+    const coordText = hasCoords
+      ? `${this.latitude.toFixed(5)}, ${this.longitude.toFixed(5)}${this.accuracyM ? ` (±${this.accuracyM}m)` : ""}`
+      : `Awaiting Location (${this.stateLabel})`;
+
+    if (this.liveCoordsEl) {
+      this.liveCoordsEl.textContent = coordText;
+    }
+    if (this.manualStatusEl) {
+      this.manualStatusEl.textContent = hasCoords ? `GPS ${coordText}` : this.stateLabel;
+    }
+    if (this.headerBadgeEl) {
+      this.headerBadgeEl.textContent = hasCoords
+        ? `GPS: ${this.latitude.toFixed(4)}, ${this.longitude.toFixed(4)}`
+        : `GPS: ${this.stateLabel}`;
+      this.headerBadgeEl.className = `status-pill ${hasCoords ? "status-ok" : ""}`.trim();
+    }
   }
 }

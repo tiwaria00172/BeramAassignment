@@ -3,12 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <title>BeRAM Road Damage Detection System</title>
-  <link
-    rel="stylesheet"
-    href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
-    crossorigin=""
-  />
+  <title>BeRAM · Real-Time Road Damage Detection &amp; Reporting</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="" />
   <link rel="stylesheet" href="/css/styles.css" />
 </head>
 <body>
@@ -17,191 +13,430 @@
       <div class="brand">
         <div class="brand-badge">BR</div>
         <div>
-          <h1>BeRAM</h1>
-          <p class="brand-subtitle">YOLOv8 Road Damage Segmentation</p>
+          <h1>BeRAM Infrastructure AI</h1>
+          <p class="brand-subtitle">YOLOv8s-seg Real-Time Road Damage Detection &amp; Auto-Reporting</p>
         </div>
       </div>
 
       <div class="header-status">
-        <span id="healthBadge" class="status-pill status-loading">Checking model...</span>
-        <span class="metric-pill" title="Evaluated on independent test set">Mask mAP@50: 69.49%</span>
+        <span id="headerHealthBadge" class="status-pill">Checking model...</span>
+        <span id="headerGpsBadge" class="status-pill">GPS: Idle</span>
+        <button type="button" id="quickStartLiveBtn" class="btn btn-small btn-accent">Live Scan</button>
       </div>
     </div>
 
-    <nav class="tab-nav" aria-label="Primary navigation">
-      <button type="button" class="tab-btn active" data-tab="inspect">Inspect &amp; Report</button>
-      <button type="button" class="tab-btn" data-tab="dashboard">Dashboard &amp; Map</button>
+    <nav class="nav-tabs" aria-label="Dashboard sections">
+      <button type="button" class="nav-tab active" data-section="overview">Overview</button>
+      <button type="button" class="nav-tab" data-section="live">Live Monitoring</button>
+      <button type="button" class="nav-tab" data-section="reports">Damage Reports</button>
+      <button type="button" class="nav-tab" data-section="map">Interactive Map</button>
+      <button type="button" class="nav-tab" data-section="analytics">Analytics</button>
+      <button type="button" class="nav-tab" data-section="settings">Settings</button>
     </nav>
   </header>
 
   <main class="main-container">
-    <!-- TAB 1: LIVE CAMERA, SEGMENTATION & REPORT SUBMISSION -->
-    <section id="tab-inspect" class="tab-panel active">
-      <div class="inspect-grid">
-        <!-- Camera / Upload Card -->
+    <!-- 1. OVERVIEW -->
+    <section id="section-overview" class="app-section active">
+      <div class="section-top">
+        <h2>Infrastructure Overview</h2>
+        <button type="button" id="overviewRefreshBtn" class="btn btn-small btn-secondary">Refresh</button>
+      </div>
+
+      <div class="kpi-grid">
+        <div class="kpi-card"><span class="kpi-label">Total Reports</span><strong id="ovTotalReports" class="kpi-value">0</strong></div>
+        <div class="kpi-card kpi-pothole"><span class="kpi-label">Unique Potholes</span><strong id="ovPotholes" class="kpi-value">0</strong></div>
+        <div class="kpi-card kpi-crack"><span class="kpi-label">Unique Cracks</span><strong id="ovCracks" class="kpi-value">0</strong></div>
+        <div class="kpi-card"><span class="kpi-label">Pending Review</span><strong id="ovPending" class="kpi-value">0</strong></div>
+        <div class="kpi-card kpi-verified"><span class="kpi-label">Verified</span><strong id="ovVerified" class="kpi-value">0</strong></div>
+        <div class="kpi-card kpi-resolved"><span class="kpi-label">Resolved</span><strong id="ovResolved" class="kpi-value">0</strong></div>
+        <div class="kpi-card"><span class="kpi-label">Awaiting Location</span><strong id="ovAwaitingLoc" class="kpi-value">0</strong></div>
+      </div>
+
+      <div class="overview-grid">
         <article class="card">
           <div class="card-header">
-            <h2>1. Capture Road Image</h2>
-            <span id="cameraStatus" class="helper-pill">Camera idle</span>
+            <h3>Recent Detections</h3>
           </div>
-
-          <div class="viewport-box" id="cameraViewport">
-            <video id="cameraVideo" class="media-frame hidden" autoplay playsinline muted></video>
-            <canvas id="liveOverlayCanvas" class="live-overlay hidden"></canvas>
-            <div id="liveHudBadge" class="live-hud hidden">Live AI: warming up...</div>
-            <img id="capturedPreview" class="media-frame hidden" alt="Captured road surface" />
-            <div id="cameraPlaceholder" class="placeholder-box">
-              <p>Start the rear camera for live continuous segmentation, or upload/take a road photo.</p>
-              <p class="muted-note">
-                Note: Mobile browsers require HTTPS (or localhost) for live WebRTC camera streaming. File capture works everywhere.
-              </p>
-            </div>
-            <canvas id="captureCanvas" class="hidden"></canvas>
-          </div>
-
-          <div class="button-row">
-            <button type="button" id="startCameraBtn" class="btn btn-primary">Start Live Camera</button>
-            <button type="button" id="toggleLiveBtn" class="btn btn-secondary hidden">Live Detect: ON</button>
-            <button type="button" id="captureBtn" class="btn btn-accent" disabled>Freeze &amp; Capture</button>
-            <button type="button" id="stopCameraBtn" class="btn btn-secondary hidden">Stop Camera</button>
-            <label class="btn btn-outline file-label" for="fileInput">
-              Upload / Phone Photo
-              <input id="fileInput" type="file" accept="image/*" capture="environment" class="hidden" />
-            </label>
-          </div>
-
-          <div class="threshold-row">
-            <label for="confSlider">
-              Confidence threshold: <strong id="confValue">0.25</strong>
-            </label>
-            <input id="confSlider" type="range" min="0.15" max="0.85" step="0.05" value="0.25" />
-            <button type="button" id="reanalyzeBtn" class="btn btn-small btn-secondary" disabled>
-              Re-run Segmentation
-            </button>
-          </div>
+          <div id="overviewRecentList" class="recent-list"></div>
         </article>
 
-        <!-- Segmentation Output Card -->
         <article class="card">
           <div class="card-header">
-            <h2>2. Segmentation Results</h2>
-            <div class="view-toggle" role="group" aria-label="Image view mode">
-              <button type="button" id="viewSegmentedBtn" class="toggle-btn active" disabled>Mask Overlay</button>
-              <button type="button" id="viewOriginalBtn" class="toggle-btn" disabled>Original</button>
+            <h3>Evaluated Model Benchmark (best_baseline.pt)</h3>
+          </div>
+          <div class="metrics-list">
+            <div class="metric-row"><span>Overall Mask mAP@50</span><strong>69.49%</strong></div>
+            <div class="metric-row"><span>Overall Mask mAP@50-95</span><strong>41.39%</strong></div>
+            <div class="metric-row"><span>Pothole Mask mAP@50</span><strong class="text-pothole">93.50%</strong></div>
+            <div class="metric-row"><span>Crack Mask mAP@50</span><strong class="text-crack">45.50%</strong></div>
+          </div>
+          <p class="muted-note">
+            Workflow: Live Camera &rarr; YOLOv8 Segmentation &rarr; Multi-Frame Tracker &rarr; GPS Capture &rarr; Duplicate-Safe Auto-Registration &rarr; SQLite &rarr; Map.
+          </p>
+        </article>
+      </div>
+    </section>
+
+    <!-- 2. LIVE MONITORING & MANUAL UPLOAD -->
+    <section id="section-live" class="app-section">
+      <div class="live-layout">
+        <article class="card">
+          <div class="card-header">
+            <h2>Live Road Camera &amp; Auto-Registration</h2>
+            <div class="header-badges">
+              <span id="liveScanStatus" class="status-pill">Idle</span>
+              <span id="autoRegStatusText" class="status-pill status-ok">Auto-Register: ON</span>
             </div>
           </div>
 
           <div class="viewport-box">
-            <img id="resultImage" class="media-frame hidden" alt="Segmentation mask overlay" />
-            <div id="resultPlaceholder" class="placeholder-box">
-              <p>Capture or upload an image to view YOLOv8 segmentation masks.</p>
+            <video id="cameraVideo" class="media-frame hidden" autoplay playsinline muted></video>
+            <canvas id="liveOverlayCanvas" class="live-overlay hidden"></canvas>
+            <div id="cameraPlaceholder" class="placeholder-box">
+              <p>Tap <strong>Start Scanning</strong> to activate your rear phone camera with real-time YOLOv8 segmentation and automatic duplicate-safe registration.</p>
+              <p class="muted-note">Mobile browsers require HTTPS (or localhost) for WebRTC camera and GPS access.</p>
+            </div>
+            <canvas id="captureCanvas" class="hidden"></canvas>
+          </div>
+
+          <div class="telemetry-grid">
+            <div class="telemetry-item"><span>Measured FPS</span><strong id="metricFps">0.0</strong></div>
+            <div class="telemetry-item"><span>Inference</span><strong id="metricLatency">-</strong></div>
+            <div class="telemetry-item"><span>End-to-End</span><strong id="metricE2E">-</strong></div>
+            <div class="telemetry-item"><span>Unique Saved</span><strong id="metricUniqueSession">0</strong></div>
+            <div class="telemetry-item"><span>Dupes Prevented</span><strong id="metricDuplicates">0</strong></div>
+          </div>
+
+          <div class="gps-strip">
+            <span>Live GPS:</span>
+            <strong id="liveGpsDisplay">Awaiting Location (Idle)</strong>
+          </div>
+
+          <div class="button-row">
+            <button type="button" id="startScanBtn" class="btn btn-primary">Start Scanning</button>
+            <button type="button" id="pauseScanBtn" class="btn btn-secondary" disabled>Pause Scanning</button>
+            <button type="button" id="stopScanBtn" class="btn btn-danger" disabled>Stop Scanning</button>
+          </div>
+
+          <div class="controls-grid">
+            <label class="switch-row">
+              <input id="autoRegToggle" type="checkbox" checked />
+              <span>Automatic Damage Registration</span>
+            </label>
+
+            <div class="field-group">
+              <label for="liveConfSlider">Min Confidence: <strong id="liveConfValue">0.25</strong></label>
+              <input id="liveConfSlider" type="range" min="0.15" max="0.85" step="0.05" value="0.25" />
+            </div>
+
+            <div class="field-group">
+              <label for="liveConfirmFramesSelect">Confirm Frames</label>
+              <select id="liveConfirmFramesSelect">
+                <option value="1">1 frame (instant)</option>
+                <option value="2">2 frames</option>
+                <option value="3" selected>3 frames (recommended)</option>
+                <option value="4">4 frames</option>
+                <option value="5">5 frames</option>
+              </select>
             </div>
           </div>
 
-          <div id="predictionSummary" class="summary-strip hidden">
-            <span class="badge badge-pothole">Potholes: <strong id="predPotholeCount">0</strong></span>
-            <span class="badge badge-crack">Cracks: <strong id="predCrackCount">0</strong></span>
-            <span class="badge badge-neutral">Time: <strong id="predTimeMs">-</strong></span>
+          <div class="subpanel">
+            <h3>Active Frame Detections</h3>
+            <div id="liveDetectionsList" class="detections-stack">
+              <div class="muted-note">Start scanning to inspect live tracks and segmentation masks.</div>
+            </div>
           </div>
 
-          <div id="detectionList" class="detection-list"></div>
+          <div class="subpanel">
+            <h3>Registration &amp; Tracking Feed</h3>
+            <div id="liveToastFeed" class="toast-feed"></div>
+          </div>
         </article>
-      </div>
 
-      <!-- GPS & Report Submission Card -->
-      <article class="card report-submit-card">
-        <div class="card-header">
-          <h2>3. GPS Location &amp; Submit Report</h2>
-          <span id="gpsStatus" class="helper-pill">Location not captured</span>
-        </div>
-
-        <div class="gps-grid">
-          <div class="gps-actions">
-            <button type="button" id="getGpsBtn" class="btn btn-primary">Use Browser GPS</button>
-            <span id="gpsAccuracy" class="muted-note">Request geolocation permission to attach coordinates.</span>
+        <!-- Manual Upload Card -->
+        <article class="card">
+          <div class="card-header">
+            <h2>Manual Image Upload</h2>
+            <div class="view-toggle">
+              <button type="button" id="manualViewMaskBtn" class="toggle-btn active" disabled>Mask</button>
+              <button type="button" id="manualViewOrigBtn" class="toggle-btn" disabled>Original</button>
+            </div>
           </div>
+
+          <div class="viewport-box">
+            <img id="manualPreviewImg" class="media-frame hidden" alt="Manual upload segmentation preview" />
+            <div id="manualPlaceholder" class="placeholder-box">
+              <p>Upload a road image or take a still photo to segment and submit manually.</p>
+            </div>
+          </div>
+
+          <div class="button-row">
+            <label class="btn btn-primary file-label" for="manualFileInput">
+              Choose / Capture Photo
+              <input id="manualFileInput" type="file" accept="image/*" capture="environment" class="hidden" />
+            </label>
+            <button type="button" id="manualAnalyzeBtn" class="btn btn-secondary" disabled>Re-Run AI</button>
+            <button type="button" id="manualGetGpsBtn" class="btn btn-outline">Capture GPS</button>
+          </div>
+
+          <div class="threshold-row">
+            <label for="manualConfSlider">Confidence: <strong id="manualConfValue">0.25</strong></label>
+            <input id="manualConfSlider" type="range" min="0.15" max="0.85" step="0.05" value="0.25" />
+          </div>
+
+          <p id="manualResultSummary" class="muted-note">No manual image analyzed yet.</p>
 
           <div class="coord-inputs">
             <div class="field-group">
-              <label for="latInput">Latitude</label>
-              <input id="latInput" type="number" step="any" min="-90" max="90" placeholder="e.g. 12.9716" />
+              <label for="manualLatInput">Latitude</label>
+              <input id="manualLatInput" type="number" step="any" min="-90" max="90" placeholder="Optional" />
             </div>
             <div class="field-group">
-              <label for="lngInput">Longitude</label>
-              <input id="lngInput" type="number" step="any" min="-180" max="180" placeholder="e.g. 77.5946" />
+              <label for="manualLngInput">Longitude</label>
+              <input id="manualLngInput" type="number" step="any" min="-180" max="180" placeholder="Optional" />
             </div>
           </div>
+          <p id="manualGpsStatus" class="muted-note">Location optional (marked Awaiting Location if empty).</p>
 
           <div class="field-group">
-            <label for="notesInput">Inspection Notes (optional)</label>
-            <textarea id="notesInput" rows="2" maxlength="500" placeholder="Road lane, severity observation, landmark..."></textarea>
+            <label for="manualNotesInput">Field Notes</label>
+            <textarea id="manualNotesInput" rows="2" maxlength="500" placeholder="Lane, landmark, severity notes..."></textarea>
+          </div>
+
+          <div class="submit-footer">
+            <span id="manualFeedback" class="muted-note"></span>
+            <button type="button" id="manualSubmitBtn" class="btn btn-accent" disabled>Submit Report</button>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <!-- 3. DAMAGE REPORTS TABLE & ADMIN -->
+    <section id="section-reports" class="app-section">
+      <div class="section-top">
+        <h2>Damage Reports Management</h2>
+        <span id="repCountLabel" class="status-pill">0 reports</span>
+      </div>
+
+      <article class="card">
+        <div class="filter-toolbar">
+          <input id="repSearchInput" type="search" placeholder="Search ID, class, notes..." />
+          <select id="repTypeFilter">
+            <option value="all">All Classes</option>
+            <option value="pothole">Pothole</option>
+            <option value="crack">Crack</option>
+            <option value="any_damage">Any Damage</option>
+          </select>
+          <select id="repStatusFilter">
+            <option value="all">All Statuses</option>
+            <option value="Pending Review">Pending Review</option>
+            <option value="Verified">Verified</option>
+            <option value="Resolved">Resolved</option>
+            <option value="Rejected">Rejected</option>
+          </select>
+          <select id="repSourceFilter">
+            <option value="all">All Sources</option>
+            <option value="live_camera">Live Camera</option>
+            <option value="manual_upload">Manual Upload</option>
+          </select>
+          <select id="repSortBy">
+            <option value="created_at">Sort: Timestamp</option>
+            <option value="confidence">Sort: Confidence</option>
+            <option value="observation_count">Sort: Observations</option>
+            <option value="id">Sort: Report ID</option>
+          </select>
+          <select id="repSortDir">
+            <option value="desc">Desc</option>
+            <option value="asc">Asc</option>
+          </select>
+          <button type="button" id="repSearchBtn" class="btn btn-small btn-primary">Search</button>
+          <button type="button" id="repRefreshBtn" class="btn btn-small btn-secondary">Refresh</button>
+        </div>
+
+        <div class="table-wrap desktop-only">
+          <table class="reports-table">
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>Image</th>
+                <th>Damage Type</th>
+                <th>Confidence</th>
+                <th>Coordinates</th>
+                <th>Timestamp</th>
+                <th>Obs</th>
+                <th>Status</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody id="reportsTableBody"></tbody>
+          </table>
+        </div>
+
+        <div id="reportsMobileCards" class="mobile-only mobile-cards-grid"></div>
+      </article>
+    </section>
+
+    <!-- 4. INTERACTIVE MAP -->
+    <section id="section-map" class="app-section">
+      <div class="section-top">
+        <h2>Interactive Road Damage Map</h2>
+        <span id="mapStatsLabel" class="status-pill">0 geotagged reports</span>
+      </div>
+
+      <article class="card">
+        <div class="filter-toolbar">
+          <select id="mapTypeFilter">
+            <option value="all">All Damage Types</option>
+            <option value="pothole">Pothole Only</option>
+            <option value="crack">Crack Only</option>
+          </select>
+          <select id="mapStatusFilter">
+            <option value="all">All Statuses</option>
+            <option value="Pending Review">Pending Review</option>
+            <option value="Verified">Verified</option>
+            <option value="Resolved">Resolved</option>
+            <option value="Rejected">Rejected</option>
+          </select>
+          <input id="mapDateFrom" type="date" aria-label="From date" />
+          <input id="mapDateTo" type="date" aria-label="To date" />
+          <button type="button" id="mapApplyBtn" class="btn btn-small btn-primary">Apply Filters</button>
+        </div>
+
+        <div class="map-legend">
+          <span><i class="dot dot-pothole"></i> Pothole</span>
+          <span><i class="dot dot-crack"></i> Crack</span>
+        </div>
+
+        <div id="damageMap" class="damage-map"></div>
+        <div id="mapFallback" class="map-fallback hidden">
+          Map tiles could not load offline. Coordinates remain available in Damage Reports.
+        </div>
+      </article>
+    </section>
+
+    <!-- 5. ANALYTICS -->
+    <section id="section-analytics" class="app-section">
+      <div class="section-top">
+        <h2>Analytics &amp; Distribution</h2>
+        <button type="button" id="analyticsRefreshBtn" class="btn btn-small btn-secondary">Refresh</button>
+      </div>
+
+      <div class="analytics-grid">
+        <article class="card"><h3>By Damage Type</h3><div id="chartDamageType" class="bar-chart"></div></article>
+        <article class="card"><h3>By Review Status</h3><div id="chartStatus" class="bar-chart"></div></article>
+        <article class="card"><h3>By Capture Source</h3><div id="chartSource" class="bar-chart"></div></article>
+        <article class="card"><h3>Daily Detections</h3><div id="chartDate" class="bar-chart"></div></article>
+      </div>
+    </section>
+
+    <!-- 6. SETTINGS & MODEL INFO -->
+    <section id="section-settings" class="app-section">
+      <div class="section-top">
+        <h2>Detection &amp; Tracking Settings</h2>
+      </div>
+
+      <div class="overview-grid">
+        <article class="card">
+          <h3>Live Pipeline &amp; Duplicate Thresholds</h3>
+          <div class="settings-form">
+            <div class="field-group">
+              <label for="setConfInput">Default Confidence Threshold</label>
+              <input id="setConfInput" type="number" min="0.05" max="0.95" step="0.05" />
+            </div>
+            <div class="field-group">
+              <label for="setConfirmInput">Confirmation Frames</label>
+              <input id="setConfirmInput" type="number" min="1" max="10" step="1" />
+            </div>
+            <label class="switch-row">
+              <input id="setAutoRegInput" type="checkbox" />
+              <span>Enable Automatic Registration by Default</span>
+            </label>
+            <div class="field-group">
+              <label for="setImgSizeInput">Live Inference Resolution (px)</label>
+              <select id="setImgSizeInput">
+                <option value="480">480 px (Fastest / Highest FPS)</option>
+                <option value="640">640 px (Higher Detail)</option>
+              </select>
+            </div>
+            <div class="field-group">
+              <label for="setJpegQualityInput">Live JPEG Compression Quality (0.5 - 0.95)</label>
+              <input id="setJpegQualityInput" type="number" min="0.5" max="0.95" step="0.05" />
+            </div>
+            <div class="field-group">
+              <label for="setDupRadiusInput">Duplicate GPS Proximity Radius (meters)</label>
+              <input id="setDupRadiusInput" type="number" min="1" max="200" step="1" />
+            </div>
+            <div class="field-group">
+              <label for="setDupWindowInput">Duplicate Temporal Window (seconds)</label>
+              <input id="setDupWindowInput" type="number" min="5" max="3600" step="5" />
+            </div>
+            <div class="submit-footer">
+              <span id="settingsSaveMsg" class="muted-note"></span>
+              <button type="button" id="saveSettingsBtn" class="btn btn-primary">Save Settings</button>
+            </div>
+          </div>
+        </article>
+
+        <article class="card">
+          <h3>Loaded Model Information (/api/model-info)</h3>
+          <pre id="modelInfoJson" class="code-box">Loading...</pre>
+        </article>
+      </div>
+    </section>
+  </main>
+
+  <!-- INSPECT & ADMIN MODAL -->
+  <div id="reportModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="card-header">
+        <h3 id="modalTitle">Report Details</h3>
+        <button type="button" id="closeModalBtn" class="btn btn-small btn-secondary">Close</button>
+      </div>
+      <div class="modal-body">
+        <div class="viewport-box">
+          <img id="modalImage" class="media-frame" alt="Report visual inspection" />
+        </div>
+        <button type="button" id="modalToggleImgBtn" class="btn btn-small btn-outline">Show Original</button>
+        <div id="modalMeta" class="modal-meta"></div>
+
+        <div class="coord-inputs">
+          <div class="field-group">
+            <label for="modalStatusSelect">Admin Status</label>
+            <select id="modalStatusSelect">
+              <option value="Pending Review">Pending Review</option>
+              <option value="Verified">Verified</option>
+              <option value="Resolved">Resolved</option>
+              <option value="Rejected">Rejected</option>
+            </select>
+          </div>
+          <div class="field-group">
+            <label for="modalNotesInput">Admin Notes</label>
+            <input id="modalNotesInput" type="text" maxlength="500" />
+          </div>
+        </div>
+
+        <div class="coord-inputs">
+          <div class="field-group">
+            <label for="modalLatInput">Latitude (optional override)</label>
+            <input id="modalLatInput" type="number" step="any" min="-90" max="90" />
+          </div>
+          <div class="field-group">
+            <label for="modalLngInput">Longitude (optional override)</label>
+            <input id="modalLngInput" type="number" step="any" min="-180" max="180" />
           </div>
         </div>
 
         <div class="submit-footer">
-          <p id="submitFeedback" class="feedback-text" aria-live="polite"></p>
-          <button type="button" id="submitReportBtn" class="btn btn-accent btn-large" disabled>
-            Submit Road Damage Report
-          </button>
-        </div>
-      </article>
-    </section>
-
-    <!-- TAB 2: DASHBOARD & INTERACTIVE MAP -->
-    <section id="tab-dashboard" class="tab-panel">
-      <div class="kpi-grid">
-        <div class="kpi-card">
-          <span class="kpi-label">Total Reports</span>
-          <strong id="kpiTotalReports" class="kpi-value">0</strong>
-        </div>
-        <div class="kpi-card kpi-pothole">
-          <span class="kpi-label">Potholes Detected</span>
-          <strong id="kpiPotholes" class="kpi-value">0</strong>
-        </div>
-        <div class="kpi-card kpi-crack">
-          <span class="kpi-label">Cracks Detected</span>
-          <strong id="kpiCracks" class="kpi-value">0</strong>
-        </div>
-        <div class="kpi-card">
-          <span class="kpi-label">Geotagged Reports</span>
-          <strong id="kpiGeotagged" class="kpi-value">0</strong>
+          <button type="button" id="modalDeleteBtn" class="btn btn-small btn-danger">Delete Report</button>
+          <button type="button" id="modalSaveBtn" class="btn btn-primary">Save Changes</button>
         </div>
       </div>
+    </div>
+  </div>
 
-      <article class="card">
-        <div class="filter-bar">
-          <div class="filter-chips" role="group" aria-label="Filter by damage type">
-            <button type="button" class="filter-chip active" data-filter="all">All</button>
-            <button type="button" class="filter-chip" data-filter="pothole">Pothole</button>
-            <button type="button" class="filter-chip" data-filter="crack">Crack</button>
-            <button type="button" class="filter-chip" data-filter="any_damage">Any Damage</button>
-            <button type="button" class="filter-chip" data-filter="no_damage">No Damage</button>
-          </div>
-          <button type="button" id="refreshDashboardBtn" class="btn btn-small btn-secondary">Refresh</button>
-        </div>
-
-        <div class="map-wrapper">
-          <div id="damageMap" class="damage-map"></div>
-          <div id="mapFallback" class="map-fallback hidden">
-            Interactive map tiles unavailable offline. Coordinates are still shown on each report card below.
-          </div>
-        </div>
-      </article>
-
-      <section class="reports-section">
-        <div class="section-heading">
-          <h2>Submitted Reports</h2>
-          <span id="reportsCountLabel" class="helper-pill">0 reports</span>
-        </div>
-        <div id="reportsGrid" class="reports-grid"></div>
-      </section>
-    </section>
-  </main>
-
-  <script
-    src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
-    crossorigin=""
-  ></script>
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
   <script type="module" src="/js/app.js"></script>
 </body>
 </html>

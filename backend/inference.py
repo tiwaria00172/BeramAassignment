@@ -19,6 +19,8 @@ from backend.config import (
     DEFAULT_CLASS_COLOR_BGR,
     DEFAULT_CONF_THRESHOLD,
     DEFAULT_IOU_THRESHOLD,
+    DEFAULT_LIVE_IMGSZ,
+    DEFAULT_PREDICT_IMGSZ,
     MODEL_PATH,
 )
 from backend.schemas import DetectionOut
@@ -26,7 +28,7 @@ from backend.schemas import DetectionOut
 
 @dataclass
 class InferenceResult:
-    """Internal result holding structured detections and encoded image buffers."""
+    """Internal result holding structured detections and optional encoded image buffers."""
 
     image_width: int
     image_height: int
@@ -36,9 +38,9 @@ class InferenceResult:
     pothole_count: int
     crack_count: int
     detections: list[DetectionOut]
-    original_jpeg_bytes: bytes
-    annotated_jpeg_bytes: bytes
-    annotated_image_base64: str
+    original_jpeg_bytes: bytes | None = None
+    annotated_jpeg_bytes: bytes | None = None
+    annotated_image_base64: str | None = None
 
 
 class RoadDamageSegmenter:
@@ -60,24 +62,31 @@ class RoadDamageSegmenter:
         raw_names = getattr(self.model, "names", {}) or {}
         self.classes = {int(k): str(v) for k, v in raw_names.items()}
 
-        # Warm up model graph once at startup so the first live frame is fast.
+        # Warm up both live and full-image input sizes so first requests do not stall.
         dummy = np.zeros((320, 320, 3), dtype=np.uint8)
-        self.model.predict(source=dummy, imgsz=640, conf=DEFAULT_CONF_THRESHOLD, verbose=False)
+        for imgsz in (DEFAULT_LIVE_IMGSZ, DEFAULT_PREDICT_IMGSZ):
+            self.model.predict(source=dummy, imgsz=imgsz, conf=DEFAULT_CONF_THRESHOLD, verbose=False)
 
     @property
     def is_loaded(self) -> bool:
         """Return True when the model instance has been initialized."""
         return self.model is not None
 
-    def decode_image(self, raw_bytes: bytes) -> tuple[np.ndarray, bytes]:
-        """Decode uploaded bytes with EXIF orientation correction into BGR array and normalized JPEG bytes."""
+    def decode_image(
+        self,
+        raw_bytes: bytes,
+        encode_original: bool = True,
+    ) -> tuple[np.ndarray, bytes | None]:
+        """Decode uploaded bytes with EXIF orientation correction into BGR array."""
         try:
             with Image.open(io.BytesIO(raw_bytes)) as pil_img:
                 oriented = ImageOps.exif_transpose(pil_img).convert("RGB")
                 rgb_array = np.array(oriented)
-                jpeg_buffer = io.BytesIO()
-                oriented.save(jpeg_buffer, format="JPEG", quality=92)
-                original_jpeg = jpeg_buffer.getvalue()
+                original_jpeg: bytes | None = None
+                if encode_original:
+                    jpeg_buffer = io.BytesIO()
+                    oriented.save(jpeg_buffer, format="JPEG", quality=92)
+                    original_jpeg = jpeg_buffer.getvalue()
         except (UnidentifiedImageError, OSError, ValueError) as exc:
             raise ValueError("Invalid or unsupported image file.") from exc
 
@@ -89,18 +98,22 @@ class RoadDamageSegmenter:
         raw_bytes: bytes,
         conf: float = DEFAULT_CONF_THRESHOLD,
         iou: float = DEFAULT_IOU_THRESHOLD,
+        imgsz: int = DEFAULT_PREDICT_IMGSZ,
+        render_annotated: bool = True,
+        encode_original: bool = True,
     ) -> InferenceResult:
-        """Run YOLOv8 segmentation on an image and return detections + mask-annotated image."""
+        """Run YOLOv8 segmentation on an image and return detections and optional overlays."""
         if not self.is_loaded or self.model is None:
             raise RuntimeError("Segmentation model is not loaded.")
 
-        bgr_image, original_jpeg = self.decode_image(raw_bytes)
+        bgr_image, original_jpeg = self.decode_image(raw_bytes, encode_original=encode_original)
         height, width = bgr_image.shape[:2]
         total_pixels = float(max(width * height, 1))
 
         start_time = time.perf_counter()
         results = self.model.predict(
             source=bgr_image,
+            imgsz=imgsz,
             conf=conf,
             iou=iou,
             verbose=False,
@@ -109,16 +122,18 @@ class RoadDamageSegmenter:
 
         result = results[0]
         detections = self._extract_detections(result, width, height, total_pixels)
-        annotated_bgr = self._render_segmentation_overlay(bgr_image, detections)
 
-        success, encoded_annotated = cv2.imencode(
-            ".jpg", annotated_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 90]
-        )
-        if not success:
-            raise RuntimeError("Failed to encode annotated segmentation image.")
-
-        annotated_bytes = encoded_annotated.tobytes()
-        annotated_b64 = "data:image/jpeg;base64," + base64.b64encode(annotated_bytes).decode("ascii")
+        annotated_bytes: bytes | None = None
+        annotated_b64: str | None = None
+        if render_annotated:
+            annotated_bgr = self._render_segmentation_overlay(bgr_image, detections)
+            success, encoded_annotated = cv2.imencode(
+                ".jpg", annotated_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 88]
+            )
+            if not success:
+                raise RuntimeError("Failed to encode annotated segmentation image.")
+            annotated_bytes = encoded_annotated.tobytes()
+            annotated_b64 = "data:image/jpeg;base64," + base64.b64encode(annotated_bytes).decode("ascii")
 
         pothole_count = sum(1 for d in detections if d.class_name.lower() == "pothole")
         crack_count = sum(1 for d in detections if d.class_name.lower() == "crack")
@@ -176,7 +191,6 @@ class RoadDamageSegmenter:
 
             area_px = 0.0
             if mask_tensors is not None and idx < len(mask_tensors):
-                # Resize binary mask from model proto resolution to original image dimensions if needed.
                 raw_mask = mask_tensors[idx]
                 if raw_mask.shape[0] != height or raw_mask.shape[1] != width:
                     resized_mask = cv2.resize(
@@ -229,7 +243,6 @@ class RoadDamageSegmenter:
                 poly_np = np.array(det.mask_polygon, dtype=np.int32).reshape((-1, 1, 2))
                 cv2.fillPoly(overlay, [poly_np], color)
 
-        # Blend filled segmentation masks at 38% opacity so underlying road texture remains visible.
         annotated = cv2.addWeighted(overlay, 0.38, annotated, 0.62, 0)
 
         for det in detections:

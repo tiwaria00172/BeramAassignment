@@ -1,73 +1,92 @@
-# BeRAM Road Damage Detection System
+# BeRAM — Real-Time Road Damage Detection & Automatic Reporting System
 
-Web application built around a pre-trained **YOLOv8 segmentation model** (`models/best_baseline.pt`) to detect and segment **potholes** and **cracks** from road images, attach browser GPS coordinates, store inspection reports in SQLite, and visualize damage reports on an interactive dashboard and map.
+Mobile-first AI road infrastructure monitoring platform powered by a custom-trained **YOLOv8 segmentation model** (`models/best_baseline.pt`) for real-time **pothole** and **crack** segmentation, multi-frame object tracking, GPS capture, duplicate-safe automatic damage registration, SQLite persistence, and an interactive administrative dashboard & map.
 
 ---
 
-## Model Summary
+## 1. Model Information & Evaluation
 
-- **Weights file**: `models/best_baseline.pt` (used read-only; never retrained or modified)
+- **Weights**: `models/best_baseline.pt` (used strictly read-only; never retrained or modified)
 - **Task**: Instance Segmentation (`segment`)
 - **Classes**:
   - `0`: `pothole`
   - `1`: `crack`
-- **Reported Independent Test Set Evaluation**:
-  - **Mask mAP@50**: `69.49%`
-  - **Mask mAP@50-95**: `41.39%`
+- **Independent Test Set Evaluation**:
+  - **Overall Mask mAP@50**: `69.49%`
+  - **Overall Mask mAP@50-95**: `41.39%`
+  - **Pothole Mask mAP@50**: `93.50%`
+  - **Crack Mask mAP@50**: `45.50%`
 - **Training Dataset (1,317 image-label pairs; 921 train / 263 val / 133 test)**:
   - **Pothole Image Segmentation**: 780 images ([Roboflow Universe](https://universe.roboflow.com/project-uyrxf/pothole-image-segmentation-hmej6/dataset/1), CC BY 4.0)
   - **DeepCrack**: 537 images (Liu, Y. et al., 2019, *Neurocomputing*, 338, 139–153, DOI: `10.1016/j.neucom.2019.01.036`)
 
 ---
 
-## Project Architecture
+## 2. System Architecture
+
+```text
+Live Phone Camera (MediaDevices API) ──► Frame Throttled JPEG (480px) ──► POST /api/live/detect
+                                                                                 │
+Browser Geolocation API ────────────────┐                                        ▼
+                                        │                        YOLOv8s-seg (best_baseline.pt)
+Client Multi-Frame Tracker ◄────────────┴─────────────────────── Segmentation Polygons + Confidence
+         │
+         ▼ (confirmed across N frames)
+POST /api/live/register ──► Multi-Factor Duplicate Prevention (track_key + class + GPS + time)
+         │                                       │
+         ├── New damage ─────────────────────────┼──► Create Report + Save *_orig.jpg / *_seg.jpg
+         └── Same damage re-observed ────────────┴──► Increment observation_count & last_observed_at
+                                                 │
+                                                 ▼
+                                         SQLite (data/beram.db)
+                                                 │
+         ┌───────────────────────────────────────┼───────────────────────────────────────┐
+         ▼                                       ▼                                       ▼
+   Overview & Analytics               Damage Reports Admin Table                 Leaflet OSM Map
+```
+
+### Project Structure
 
 ```text
 BeRamAssignment/
 ├── models/
 │   └── best_baseline.pt         # Existing trained YOLOv8 segmentation weights
 ├── backend/
-│   ├── __init__.py
-│   ├── config.py                # Paths, thresholds, baseline metrics, color palette
-│   ├── database.py              # SQLAlchemy SQLite engine, session & schema init
+│   ├── config.py                # Paths, thresholds, baseline metrics, tracker defaults
+│   ├── database.py              # SQLAlchemy SQLite engine, session & migration guard
 │   ├── models.py                # DamageReport & Detection ORM tables
-│   ├── schemas.py               # Pydantic API contracts
-│   ├── inference.py             # YOLOv8 segmentation runner & mask overlay renderer
-│   └── main.py                  # FastAPI endpoints, static frontend & /media serving
+│   ├── schemas.py               # Pydantic request/response contracts
+│   ├── inference.py             # YOLOv8 segmentation runner (fast live mode & overlay renderer)
+│   ├── tracker.py               # Haversine distance + multi-factor duplicate prevention
+│   ├── repository.py            # SQLite persistence & analytics queries separated from routes
+│   └── main.py                  # FastAPI /api/* endpoints + static frontend & /media serving
 ├── frontend/
-│   ├── index.html               # Mobile-responsive SPA (Inspect & Report + Dashboard)
-│   ├── css/styles.css           # Responsive field-inspection styles
+│   ├── index.html               # 6-section responsive SPA (Overview, Live, Reports, Map, Analytics, Settings)
+│   ├── css/styles.css           # Dark-navy monitoring UI styles
 │   └── js/
-│       ├── api.js               # REST client for /health, /predict, /reports, /stats
-│       ├── camera.js            # WebRTC getUserMedia rear camera + file upload fallback
-│       ├── geo.js               # Browser Geolocation API + manual coordinate fallback
-│       ├── dashboard.js         # KPI cards, damage-type filters, Leaflet map & cards
-│       └── app.js               # Application state & event wiring
-├── data/                        # Auto-created at runtime
-│   ├── beram.db                 # SQLite database
-│   └── uploads/                 # Saved original (*_orig.jpg) & segmented (*_seg.jpg) images
+│       ├── api.js               # REST client for /api/*
+│       ├── live_tracker.js      # Client-side IoU + centroid multi-frame confirmation tracker
+│       ├── camera.js            # Rear camera capture + live segmentation polygon overlay
+│       ├── geo.js               # Browser Geolocation API watcher (never fabricates coords)
+│       ├── dashboard.js         # Overview, Reports table/modal, Leaflet map, Analytics charts
+│       └── app.js               # Pipeline orchestration, measured FPS telemetry, settings
 ├── tests/
-│   └── test_api.py              # Automated API & inference test suite
+│   └── test_api.py              # Automated API, tracking, duplicate prevention & overlay tests
+├── Dockerfile                   # Containerized deployment entrypoint
+├── pytest.ini
 ├── requirements.txt
 └── README.md
 ```
 
-### Request & Data Flow
-
-1. **Capture / Upload (`frontend/js/camera.js`)**: The user captures a road image via the live phone/browser camera (`getUserMedia` requesting `facingMode: environment`) or selects/takes a photo via the native file input.
-2. **Segmentation (`POST /predict` -> `backend/inference.py`)**: FastAPI decodes the image (correcting EXIF orientation), runs `YOLO('models/best_baseline.pt').predict(...)`, extracts polygon masks (`results[0].masks.xy`), computes pixel area and frame coverage %, and renders semi-transparent mask overlays onto an annotated JPEG returned as base64 alongside structured detections.
-3. **Geolocation & Report Submission (`POST /reports`)**: The browser requests GPS permission via `navigator.geolocation.getCurrentPosition` (with manual lat/lng fallback), sends the image, coordinates, and optional notes to FastAPI, which stores both original and segmented images in `data/uploads/` and persists report + detection records in SQLite (`data/beram.db`).
-4. **Dashboard & Map (`GET /reports`, `GET /stats`)**: Displays total reports, pothole/crack counts, damage-type filters (`all`, `pothole`, `crack`, `any_damage`, `no_damage`), submitted images with original/mask toggles, and an interactive Leaflet map.
-
 ---
 
-## Setup & Execution
+## 3. Setup & Running Locally
 
-### 1. Prerequisites
+### Prerequisites
 - Python 3.10+ (verified on Python 3.12.10)
-- Existing model file present at `models/best_baseline.pt`
+- `models/best_baseline.pt` present locally
 
-### 2. Install Dependencies
+### Install & Run
 ```bash
 python -m venv .venv
 # Windows PowerShell:
@@ -76,46 +95,46 @@ python -m venv .venv
 # source .venv/bin/activate
 
 pip install -r requirements.txt
-```
-
-### 3. Run the Application
-From the project root (`d:\BeRamAssignment`):
-```bash
 uvicorn backend.main:app --host 0.0.0.0 --port 8000
 ```
-Open in your browser:
-- Web UI: `http://localhost:8000`
-- Interactive API Docs (Swagger): `http://localhost:8000/docs`
-- Health Check: `http://localhost:8000/health`
 
-> **Mobile Camera & GPS Note**: Modern mobile browsers restrict `navigator.mediaDevices.getUserMedia` and `navigator.geolocation` to **HTTPS** or `localhost`. If accessing the server over a LAN IP from a phone (e.g., `http://192.168.x.x:8000`), either serve behind an HTTPS tunnel/reverse proxy or use the built-in **Upload / Phone Photo** button and manual coordinate fields.
+Open `http://localhost:8000` (Swagger API docs at `http://localhost:8000/docs`).
+
+> **Mobile HTTPS Requirement**: Mobile browsers require **HTTPS** (or `localhost`) for `getUserMedia` camera streaming and `navigator.geolocation`. Use a reverse proxy or HTTPS tunnel (e.g., `cloudflared tunnel --url http://localhost:8000`) when testing from a smartphone over the network.
 
 ---
 
-## API Endpoints
+## 4. API Documentation (`/api/*`)
 
-| Method | Path | Description |
+| Method | Endpoint | Purpose |
 | --- | --- | --- |
-| `GET` | `/` | Serves the mobile-responsive web frontend |
-| `GET` | `/health` | Returns model load status, task, class names, baseline metrics, and DB status |
-| `POST` | `/predict` | Accepts multipart `file` (+ optional `conf`, `iou` query params); returns segmentation detections, polygons, coverage %, counts, and base64 mask-annotated image |
-| `POST` | `/reports` | Accepts multipart `file`, optional `latitude`, `longitude`, `location_source`, `notes`, `conf`; runs segmentation and persists report + images to SQLite |
-| `GET` | `/reports` | Lists reports with optional `damage_type` (`all`, `pothole`, `crack`, `any_damage`, `no_damage`) |
-| `GET` | `/reports/{id}` | Retrieves a single report and its detection polygons |
-| `DELETE` | `/reports/{id}` | Deletes a report and its stored images |
-| `GET` | `/stats` | Returns aggregated report, pothole, crack, and geotagged counts |
+| `GET` | `/api/health` | Model load status, class names, baseline metrics, SQLite status |
+| `GET` | `/api/model-info` | Model configuration, default thresholds, per-class mAP metrics |
+| `POST` | `/api/predict` | Full segmentation with mask polygons and base64 annotated JPEG |
+| `POST` | `/api/live/detect` | Low-latency live frame segmentation (`imgsz=480`, skips base64 image encoding by default) |
+| `POST` | `/api/live/register` | Duplicate-safe automatic registration (creates new report or increments `observation_count`) |
+| `GET` | `/api/reports` | Search, filter (`damage_type`, `status`, `source`, `date_from`, `date_to`), and sort reports |
+| `GET` | `/api/reports/{id}` | Single report details & detection polygons |
+| `POST` | `/api/reports` | Manual image upload report submission |
+| `PATCH` | `/api/reports/{id}` | Admin status updates (`Pending Review`, `Verified`, `Resolved`, `Rejected`), notes, coords |
+| `DELETE` | `/api/reports/{id}` | Delete report and stored media files |
+| `GET` | `/api/analytics/summary` | KPI totals, review counts, and recent detections |
+| `GET` | `/api/analytics/damage-distribution` | Distributions by class, status, source, and date |
 
 ---
 
-## Running Tests
+## 5. Deployment (Docker)
 
+```bash
+docker build -t beram-road-damage .
+docker run -p 8000:8000 beram-road-damage
+```
+
+---
+
+## 6. Testing
+
+Run the automated test suite:
 ```bash
 pytest -v
 ```
-
----
-
-## Verification Scope & Limitations
-
-- Local API endpoints, SQLite persistence, and real `models/best_baseline.pt` segmentation inference can be verified locally via `pytest` and HTTP requests.
-- Real-world mobile GPS accuracy, field lighting/camera capture on physical phones, HTTPS production deployment, and sustained FPS benchmarks are **not** claimed as verified unless explicitly tested on target hardware and network environments.

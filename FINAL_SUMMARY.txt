@@ -15,6 +15,12 @@ dashboard.
 Video Demo & Application/Model Summary:
 https://drive.google.com/file/d/1CVQwqSKGjXFAE5DqXLb5a4qZMoDfC7rM/view?usp=sharing
 
+Shared Google Drive Folder:
+https://drive.google.com/drive/folders/1UsMg3tDro8yMUkpeeBrbrpyyHKLdJhmZ?usp=sharing
+
+Live Render Application:
+https://beram-road-damage.onrender.com/
+
 2. TRAINED MODEL & EVALUATION METRICS (READ-ONLY / UNMODIFIED)
 --------------------------------------------------------------------------------
 - Model file          : models/best_baseline.pt (23,841,716 bytes, unmodified)

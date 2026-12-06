@@ -1,12 +1,13 @@
 # BeRAM — AI-Powered Real-Time Road Damage Detection & Automatic Reporting System
 
 > [!IMPORTANT]
-> ### 🌐 Live Deployment, API Docs & Demo Video
+> ### 🌐 Live Deployment, API Docs, Demo Video & Drive Folder
 > - **Live Web Application (Render)**: **https://beram-road-damage.onrender.com/**
 > - **Interactive API Docs (Swagger UI)**: https://beram-road-damage.onrender.com/docs
 > - **Health Check Endpoint**: https://beram-road-damage.onrender.com/api/health
 > - **GitHub Repository**: https://github.com/tiwaria00172/BeramAassignment
 > - **Demo & Walkthrough Video**: [Watch Demo & Model Summary on Google Drive](https://drive.google.com/file/d/1CVQwqSKGjXFAE5DqXLb5a4qZMoDfC7rM/view?usp=sharing)
+> - **Google Drive Project & Training Folder**: **[Open Shared Google Drive Folder](https://drive.google.com/drive/folders/1UsMg3tDro8yMUkpeeBrbrpyyHKLdJhmZ?usp=sharing)** (`https://drive.google.com/drive/folders/1UsMg3tDro8yMUkpeeBrbrpyyHKLdJhmZ?usp=sharing`)
 
 ---
 
@@ -121,6 +122,7 @@ Trained in Google Colab on an **NVIDIA Tesla T4** GPU starting from pretrained `
 
 - Training report and verified model metadata: [training_outputs/training_report.md](training_outputs/training_report.md), [training_outputs/test_metrics.txt](training_outputs/test_metrics.txt), [training_outputs/model_info.txt](training_outputs/model_info.txt)
 - Live walkthrough & demo recording: [Google Drive Demo Video](https://drive.google.com/file/d/1CVQwqSKGjXFAE5DqXLb5a4qZMoDfC7rM/view?usp=sharing)
+- **Shared Google Drive Folder (Project & Training Resources)**: [Open Google Drive Folder](https://drive.google.com/drive/folders/1UsMg3tDro8yMUkpeeBrbrpyyHKLdJhmZ?usp=sharing)
 
 ### Training Curves (`training_outputs/results.png`)
 ![Training and Validation Results](training_outputs/results.png)

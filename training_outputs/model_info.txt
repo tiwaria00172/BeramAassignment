@@ -1,0 +1,25 @@
+BeRAM Model Checkpoint Metadata
+===============================
+Primary weights : models/best_baseline.pt
+Mirror copy     : models/best.pt, training_outputs/best.pt
+File size       : 23841716 bytes
+SHA-256         : 83ec49acd1088eed2fa7ca2795376d0c84c19ba599858f6192c3becaf26b9155
+Architecture    : yolov8s-seg.pt
+Task            : segment
+Classes         : {0: 'pothole', 1: 'crack'}
+Trained date    : 2026-12-05T17:45:40.447213+00:00
+Ultralytics ver : 8.4.227
+Training setup  : 50 epochs, imgsz=640, batch=8, AdamW (lr0=0.001667), seed=42, device=0 (Tesla T4)
+Colab project   : /content/drive/MyDrive/BeRAM_Project/runs/yolov8s_seg_pothole_crack
+Colab data yaml : /content/drive/MyDrive/BeRAM_Project/datasets/processed_v1/data.yaml
+
+Checkpoint Validation Metrics (train_metrics):
+- Box Precision : 0.79466
+- Box Recall    : 0.67075
+- Box mAP@50    : 0.73863
+- Box mAP@50-95 : 0.49186
+- Mask Precision: 0.79432
+- Mask Recall   : 0.66883
+- Mask mAP@50   : 0.72947
+- Mask mAP@50-95: 0.41206
+- Fitness       : 0.90392

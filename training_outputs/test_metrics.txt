@@ -1,0 +1,23 @@
+BeRAM YOLOv8s-seg Independent Test Evaluation Metrics
+======================================================
+Model file : models/best_baseline.pt (unmodified)
+SHA-256    : 83ec49acd1088eed2fa7ca2795376d0c84c19ba599858f6192c3becaf26b9155
+Test split : 133 images (held-out independent test set)
+
+Overall:
+- Mask Precision : 0.772
+- Mask Recall    : 0.655
+- Mask mAP@50    : 0.6949 (69.49%)
+- Mask mAP@50-95 : 0.4139 (41.39%)
+
+Class 0 - Pothole:
+- Mask Precision : 0.911
+- Mask Recall    : 0.880
+- Mask mAP@50    : 0.935 (93.50%)
+- Mask mAP@50-95 : 0.656 (65.60%)
+
+Class 1 - Crack:
+- Mask Precision : 0.633
+- Mask Recall    : 0.431
+- Mask mAP@50    : 0.455 (45.50%)
+- Mask mAP@50-95 : 0.172 (17.20%)

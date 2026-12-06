@@ -12,6 +12,9 @@ frames, attach browser GPS coordinates, prevent duplicate reports, persist
 inspection data in SQLite, and manage reports via an interactive map & admin
 dashboard.
 
+Video Demo & Application/Model Summary:
+https://drive.google.com/file/d/1CVQwqSKGjXFAE5DqXLb5a4qZMoDfC7rM/view?usp=sharing
+
 2. TRAINED MODEL & EVALUATION METRICS (READ-ONLY / UNMODIFIED)
 --------------------------------------------------------------------------------
 - Model file          : models/best_baseline.pt (23,841,716 bytes, unmodified)

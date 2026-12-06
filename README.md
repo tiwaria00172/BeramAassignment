@@ -2,6 +2,8 @@
 
 Mobile-first AI road infrastructure monitoring platform powered by a custom-trained **YOLOv8 segmentation model** (`models/best_baseline.pt`) for real-time **pothole** and **crack** segmentation, multi-frame object tracking, GPS capture, duplicate-safe automatic damage registration, SQLite persistence, and an interactive administrative dashboard & map.
 
+**Video Demo & Application/Model Walkthrough**: [Watch Demo & Summary Video on Google Drive](https://drive.google.com/file/d/1CVQwqSKGjXFAE5DqXLb5a4qZMoDfC7rM/view?usp=sharing)
+
 ---
 
 ## 1. Model Information & Evaluation

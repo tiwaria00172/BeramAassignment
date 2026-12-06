@@ -398,6 +398,11 @@ navButtons.forEach((btn) => {
   btn.addEventListener("click", () => switchSection(btn.dataset.section));
 });
 
+document.getElementById("headerPendingBadge")?.addEventListener("click", async () => {
+  await switchSection("live");
+  document.getElementById("offlineQueueList")?.scrollIntoView({ behavior: "smooth", block: "center" });
+});
+
 document.getElementById("quickStartLiveBtn")?.addEventListener("click", async () => {
   await switchSection("live");
   if (!state.scanning) startScanning();
@@ -540,7 +545,7 @@ async function queueCurrentReportOffline(reasonMsg = "") {
   const gpsNotice = coords.latitude === null
     ? " GPS unavailable — saved as awaiting location (no coordinates invented)."
     : "";
-  manualFeedback.textContent = `${reasonMsg ? `${reasonMsg} ` : ""}Queued offline (${clientReportId}).${gpsNotice}`;
+  manualFeedback.textContent = `${reasonMsg ? `${reasonMsg} ` : ""}Queued offline (${clientReportId}) — pending sync, not yet submitted to server.${gpsNotice}`;
 
   if ("serviceWorker" in navigator && "SyncManager" in window) {
     try {

@@ -38,6 +38,8 @@ class PredictResponse(BaseModel):
     estimated_severity_score: float = 0.0
     estimated_severity_level: str = "None"
     severity_is_estimated: bool = True
+    severity_coverage_pct: float = 0.0
+    severity_basis: str | None = None
     privacy_applied: bool = False
     faces_blurred: int = 0
     plates_blurred: int = 0
@@ -100,6 +102,8 @@ class ReportOut(BaseModel):
     estimated_severity_score: float = 0.0
     estimated_severity_level: str = "None"
     severity_is_estimated: bool = True
+    severity_coverage_pct: float = 0.0
+    severity_basis: str | None = None
     privacy_applied: bool = False
     faces_blurred: int = 0
     plates_blurred: int = 0

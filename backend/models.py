@@ -55,6 +55,9 @@ class DamageReport(Base):
     estimated_severity_level: Mapped[str] = mapped_column(
         String(24), default="None", nullable=False, index=True
     )
+    severity_is_estimated: Mapped[bool] = mapped_column(default=True, nullable=False)
+    severity_coverage_pct: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    severity_basis: Mapped[str | None] = mapped_column(String(255), nullable=True)
     privacy_applied: Mapped[bool] = mapped_column(default=False, nullable=False)
     faces_blurred: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     plates_blurred: Mapped[int] = mapped_column(Integer, default=0, nullable=False)

@@ -1,4 +1,19 @@
-"""Transparent road-damage severity estimation and spatial road-health clustering."""
+"""
+Transparent road-damage severity estimation and spatial road-health clustering.
+
+Scoring Formula (Heuristic Visual Estimate — NOT physical depth/width ground truth):
+    score = clamp(
+        base_class_weight (pothole=35.0, crack=20.0)
+        + min(total_mask_coverage_pct * 2.5, 40.0)
+        + min(max(total_detections - 1, 0) * 6.0, 15.0)
+        + peak_confidence * 10.0,
+        0.0,
+        100.0,
+    )
+Levels: Critical (>=80), High (>=60), Moderate (>=35), Low (>0), None (0 detections).
+Limitations: Reflects 2D image mask coverage and model confidence only; does not measure
+physical pothole depth, camera angle/distance, or road-bed structural failure.
+"""
 
 from __future__ import annotations
 
@@ -14,6 +29,7 @@ class SeverityEstimate:
 
     score: float
     level: str
+    total_coverage_pct: float
     basis: str
 
 
@@ -32,12 +48,13 @@ def estimate_visual_severity(
         return SeverityEstimate(
             score=0.0,
             level="None",
+            total_coverage_pct=0.0,
             basis="No road damage detections above confidence threshold",
         )
 
     dtype = damage_type.lower()
     base = 35.0 if dtype == "pothole" else 20.0
-    total_coverage = sum(float(d.mask_coverage_pct) for d in detections)
+    total_coverage = round(sum(float(d.mask_coverage_pct) for d in detections), 2)
     coverage_pts = min(total_coverage * 2.5, 40.0)
     multi_pts = min(max(total_detections - 1, 0) * 6.0, 15.0)
     conf_pts = max(0.0, min(float(confidence), 1.0)) * 10.0
@@ -53,10 +70,16 @@ def estimate_visual_severity(
         level = "Low"
 
     basis = (
-        f"Estimated from class={dtype}, total_mask_coverage={total_coverage:.1f}%, "
-        f"detections={total_detections}, peak_conf={confidence * 100:.0f}%"
+        f"Estimated (not ground truth): base={base:.0f} (class={dtype}) + "
+        f"coverage={coverage_pts:.1f} ({total_coverage:.2f}% mask area) + "
+        f"multi={multi_pts:.0f} ({total_detections} dets) + conf={conf_pts:.1f} ({confidence * 100:.0f}%)"
     )
-    return SeverityEstimate(score=score, level=level, basis=basis)
+    return SeverityEstimate(
+        score=score,
+        level=level,
+        total_coverage_pct=total_coverage,
+        basis=basis,
+    )
 
 
 def classify_density_tier(

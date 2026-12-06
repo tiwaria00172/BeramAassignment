@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Literal
 
 from sqlalchemy import asc, desc, func, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
 from backend.config import DEFAULT_DUPLICATE_RADIUS_M, DEFAULT_DUPLICATE_WINDOW_S
@@ -42,7 +43,9 @@ def serialize_report(report: DamageReport) -> ReportOut:
     ]
     sev_score = report.estimated_severity_score
     sev_level = report.estimated_severity_level
-    if (sev_level == "None" or sev_score == 0.0) and report.total_detections > 0:
+    sev_cov = getattr(report, "severity_coverage_pct", 0.0)
+    sev_basis = getattr(report, "severity_basis", None)
+    if (sev_level == "None" or sev_score == 0.0 or not sev_basis) and report.total_detections > 0:
         est = estimate_visual_severity(
             damage_type=report.damage_type,
             detections=detections,
@@ -51,6 +54,8 @@ def serialize_report(report: DamageReport) -> ReportOut:
         )
         sev_score = est.score
         sev_level = est.level
+        sev_cov = est.total_coverage_pct
+        sev_basis = est.basis
 
     return ReportOut(
         id=report.id,
@@ -78,7 +83,9 @@ def serialize_report(report: DamageReport) -> ReportOut:
         crack_count=report.crack_count,
         estimated_severity_score=sev_score,
         estimated_severity_level=sev_level,
-        severity_is_estimated=True,
+        severity_is_estimated=bool(getattr(report, "severity_is_estimated", True)),
+        severity_coverage_pct=float(sev_cov or 0.0),
+        severity_basis=sev_basis,
         privacy_applied=bool(report.privacy_applied),
         faces_blurred=int(report.faces_blurred),
         plates_blurred=int(report.plates_blurred),
@@ -132,12 +139,17 @@ def create_report_record(
     track_key: str | None = None,
     preferred_damage_type: str | None = None,
     client_report_id: str | None = None,
-) -> DamageReport:
-    """Persist a new DamageReport and its Detection polygons to SQLite."""
+) -> tuple[DamageReport, bool]:
+    """
+    Persist a new DamageReport and its Detection polygons to SQLite.
+
+    Returns `(report, idempotent_hit)` where `idempotent_hit=True` means a duplicate
+    `client_report_id` (including a concurrent race) resolved safely to an existing row.
+    """
     clean_client_id = client_report_id.strip() if client_report_id and client_report_id.strip() else None
     existing = find_by_client_report_id(db, clean_client_id)
     if existing is not None:
-        return existing
+        return existing, True
 
     now = datetime.now(timezone.utc)
     damage_type, top_confidence = _derive_primary_damage(result.detections, preferred_damage_type)
@@ -177,6 +189,9 @@ def create_report_record(
         crack_count=result.crack_count,
         estimated_severity_score=severity_est.score,
         estimated_severity_level=severity_est.level,
+        severity_is_estimated=True,
+        severity_coverage_pct=severity_est.total_coverage_pct,
+        severity_basis=severity_est.basis,
         privacy_applied=result.privacy_applied,
         faces_blurred=result.faces_blurred,
         plates_blurred=result.plates_blurred,
@@ -198,9 +213,16 @@ def create_report_record(
         )
 
     db.add(report)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        existing_after_race = find_by_client_report_id(db, clean_client_id)
+        if existing_after_race is not None:
+            return existing_after_race, True
+        raise
     db.refresh(report)
-    return report
+    return report, False
 
 
 def register_or_update_live_report(
@@ -268,7 +290,7 @@ def register_or_update_live_report(
         db.refresh(existing)
         return "updated_existing", match.reason, existing
 
-    created = create_report_record(
+    created, _ = create_report_record(
         db=db,
         result=result,
         original_filename=original_filename,
@@ -482,6 +504,7 @@ def backfill_missing_severities(db: Session) -> int:
                 or_(
                     DamageReport.estimated_severity_level == "None",
                     DamageReport.estimated_severity_score == 0.0,
+                    DamageReport.severity_basis.is_(None),
                 ),
             )
         ).all()
@@ -509,6 +532,9 @@ def backfill_missing_severities(db: Session) -> int:
         )
         rep.estimated_severity_score = est.score
         rep.estimated_severity_level = est.level
+        rep.severity_is_estimated = True
+        rep.severity_coverage_pct = est.total_coverage_pct
+        rep.severity_basis = est.basis
     db.commit()
     return len(rows)
 

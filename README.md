@@ -212,7 +212,8 @@ BeRamAssignment/
 ├── backend/
 │   ├── __init__.py
 │   ├── assets/
-│   │   └── face_detection_yunet_2023mar.onnx
+│   │   ├── face_detection_yunet_2023mar.onnx
+│   │   └── yolo-v9-t-384-license-plates-end2end.onnx
 │   ├── config.py
 │   ├── database.py
 │   ├── inference.py
@@ -266,7 +267,7 @@ BeRamAssignment/
 
 ## 18. Testing Instructions
 
-Run the automated backend & bonus-feature test suite (10 tests):
+Run the automated backend & bonus-feature test suite (12 tests):
 
 ```bash
 pytest -v
@@ -284,24 +285,27 @@ python scripts/benchmark_onnx.py
 
 ### Fully implemented and tested
 1. **Road Health Map (`backend/severity.py`, `GET /api/map/road-health`, `frontend/js/dashboard.js`)**:
-   - Computes transparent **estimated visual severity** (`0–100` score and `Low` / `Moderate` / `High` / `Critical` level, explicitly marked `severity_is_estimated: true`) from damage class, segmentation mask coverage %, detection count, and confidence.
+   - Computes and stores **estimated visual severity** (`estimated_severity_score` 0–100, `estimated_severity_level`, `severity_is_estimated=True`, `severity_coverage_pct`, and `severity_basis`) using the heuristic formula `clamp(base_class + min(coverage% * 2.5, 40) + min((count - 1) * 6, 15) + conf * 10, 0, 100)` (`base_pothole=35`, `base_crack=20`), explicitly distinguished from physical depth ground truth.
    - Clusters real geotagged SQLite reports within `50 m` (zero fabricated locations) into colour-coded road-health density regions (**Green**: Low, **Yellow**: Moderate, **Orange**: High, **Red**: Very High) with filters for `Potholes`, `Cracks`, `All Damage`, `Estimated Severity`, `Report Status`, and `Date`, plus toggleable `Health Zones` and `Reports` layers and detailed popups.
-2. **Automatic Face & Number-Plate Privacy Blurring (`backend/privacy.py`, `backend/assets/face_detection_yunet_2023mar.onnx`)**:
+2. **Automatic Face & Number-Plate Privacy Blurring (`backend/privacy.py`, `backend/assets/`)**:
    - Performs 100% local anonymization (zero external APIs) before images are saved to `data/uploads/` or served at `/media/*`, preserving exact image dimensions and keeping YOLOv8 pothole/crack segmentation functional.
-   - Uses OpenCV `FaceDetectorYN` (YuNet ONNX) for faces and an OpenCV morphological + Sobel vertical-edge contour detector for vehicle registration plates.
-   - Configurable via `privacy_blur` API parameter and **Settings** toggle (ON by default); stores `privacy_applied`, `faces_blurred`, `plates_blurred`, and disclaimer note in SQLite. *Limitation: automated local detection reduces exposure risk but missed detections are possible for occluded, tiny, or extreme-angle faces/plates.*
+   - **Face detection**: OpenCV `FaceDetectorYN` with YuNet (`face_detection_yunet_2023mar.onnx`, Apache-2.0, `0.22 MB`; measured `22.1 ms` CPU).
+   - **Number-plate detection**: `yolo-v9-t-384-license-plates-end2end.onnx` (`ankandrew/open-image-models`, MIT, `7.41 MB`, `onnxruntime`; measured `19.1 ms` CPU, `0.843` confidence on real car plate `fast-alpr/assets/test_image.png`, `0.428` on synthetic plate).
+   - **Strict Fail-Safe**: If `privacy_blur=True` and any detector fails (`PrivacyProcessingError`), FastAPI rejects the upload (**HTTP 503**) before storing or exposing any unblurred image. *Limitation: small, distant, heavily angled, two-line regional, or motion-blurred plates/faces can still be missed (`0` detections on wide `alpr_result.webp`).*
 3. **Offline Reporting & Automatic Synchronization (`frontend/manifest.json`, `frontend/sw.js`, `frontend/js/offline_db.js`)**:
    - Service Worker caches the frontend app shell for offline launch after initial load.
-   - Stores pending offline reports (image `Blob`, damage hint, GPS coordinates or `awaiting_location`, accuracy, timestamp, and UUID `client_report_id` idempotency key) in **IndexedDB**.
-   - Distinguishes `Pending Sync`, `Synced`, and `Failed` states in the UI with pending count badge, automatic synchronization on reconnect/startup (plus Background Sync tag fallback), manual **Sync Now / Retry**, and backend idempotency preventing duplicate reports on retry.
+   - Stores pending offline reports (image `Blob`, damage hint, GPS coordinates or `awaiting_location`, accuracy, timestamp, notes, and UUID `client_report_id` idempotency key) in **IndexedDB**.
+   - Enforces a `UNIQUE` SQLite constraint (`ix_reports_client_report_id`) and catches `IntegrityError` races atomically so concurrent retries return the existing report without duplicate DB rows or media files.
+   - Distinguishes `Pending Sync`, `Synced`, and `Failed` states with pending count badge, automatic synchronization on `online`/reopen (plus Background Sync fallback), and manual **Sync Now / Retry**.
 4. **Mobile Dashboard Responsiveness**:
    - Verified across Desktop (`1280×800`), Tablet (`768×1024`), and Mobile (`375×812`) viewports with zero page-level horizontal overflow, `>= 44px` mobile touch targets, responsive map height, and touch-friendly card layouts.
 
 ### Partially implemented or experimental
 1. **ONNX Export & CPU Benchmark (`models/best_baseline.onnx`, `scripts/benchmark_onnx.py`)**:
    - Exported a separate `models/best_baseline.onnx` (`45.15 MB`, opset 18, input `[1, 3, 640, 640]`) while keeping `models/best_baseline.pt` (`22.74 MB`, SHA-256 `83ec49ac...`) completely unmodified.
-   - Verified `onnx.checker` and `onnxruntime 1.31.0` CPU execution: matched PyTorch detections on the synthetic road sample (`pothole`, `0.885` confidence) and achieved **162.6 ms (6.15 FPS)** vs PyTorch **359.1 ms (2.78 FPS)** across 10 warmed runs on `Intel Core i5-12450H` (12 logical cores).
-   - Remains experimental for server/edge Python acceleration; not enabled in browser WASM (`onnxruntime-web`) because downloading `45.15 MB` weights + WASM runtime and decoding segmentation prototype tensors in mobile browsers is less practical than streaming ~25 KB JPEG frames to FastAPI.
+   - Verified `onnx.checker` and `onnxruntime 1.31.0` CPU execution across **6 identical test images** (`4` real captured road photos + `1` validation tile + `1` synthetic road): **exact prediction parity** (`max_conf_diff = 0.00000`, `min_box_iou = 1.0000`).
+   - **10-Run Warmed CPU Latency (`Intel Core i5-12450H`, 12 logical cores, `imgsz=640`)**: ONNX Runtime avg **150.8 ms (6.63 FPS)** vs PyTorch avg **340.1 ms (2.94 FPS)**.
+   - Remains experimental for server/edge Python acceleration; browser WASM (`onnxruntime-web`) on-phone execution was **not** implemented or tested because downloading `45.15 MB` weights + WASM runtime on mobile connections is heavier than streaming ~25 KB JPEG frames to FastAPI.
 
 ### Not implemented, with reason
 1. **TFLite Conversion & Native On-Phone Inference**:

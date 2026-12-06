@@ -144,7 +144,8 @@ export class DashboardController {
 
     document.getElementById("modalMeta").innerHTML = `
       <div><strong>Damage Type:</strong> ${escapeHtml(report.damage_type)} (${(report.confidence * 100).toFixed(1)}%)</div>
-      <div><strong>Estimated Severity:</strong> ${escapeHtml(report.estimated_severity_level)} (${report.estimated_severity_score}/100, heuristic)</div>
+      <div><strong>Estimated Severity (Not Ground Truth):</strong> ${escapeHtml(report.estimated_severity_level)} (${report.estimated_severity_score}/100 · Mask coverage: ${report.severity_coverage_pct ?? 0}%)</div>
+      ${report.severity_basis ? `<div class="muted-note">${escapeHtml(report.severity_basis)}</div>` : ""}
       <div><strong>Source:</strong> ${escapeHtml(report.source)} · <strong>Observations:</strong> ${report.observation_count}</div>
       <div><strong>First Seen:</strong> ${escapeHtml(formatTime(report.created_at))}</div>
       <div><strong>Last Observed:</strong> ${escapeHtml(formatTime(report.last_observed_at))}</div>

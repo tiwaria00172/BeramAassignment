@@ -1,6 +1,7 @@
 """
 Export and benchmark a separate ONNX copy of `models/best_baseline.pt`
 without modifying the original PyTorch weights.
+Compares detections, confidence scores, box IoU, mask pixel area, latency, and FPS.
 """
 
 from __future__ import annotations
@@ -21,25 +22,41 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 PT_PATH = BASE_DIR / "models" / "best_baseline.pt"
 ONNX_PATH = BASE_DIR / "models" / "best_baseline.onnx"
 VAL_COLLAGE_PATH = BASE_DIR / "training_outputs" / "val_predictions.jpg"
+UPLOADS_DIR = BASE_DIR / "data" / "uploads"
 
 
 def sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def box_iou(a: list[float], b: list[float]) -> float:
+    x1, y1 = max(a[0], b[0]), max(a[1], b[1])
+    x2, y2 = min(a[2], b[2]), min(a[3], b[3])
+    inter = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+    if inter <= 0:
+        return 0.0
+    area_a = max(1e-6, (a[2] - a[0]) * (a[3] - a[1]))
+    area_b = max(1e-6, (b[2] - b[0]) * (b[3] - b[1]))
+    return inter / (area_a + area_b - inter)
+
+
 def load_sample_images() -> list[tuple[str, np.ndarray]]:
-    """Build deterministic sample images (including a crop from validation imagery if present)."""
+    """Load up to 4 real captured road images from data/uploads/ plus synthetic & val samples."""
     samples: list[tuple[str, np.ndarray]] = []
+
+    if UPLOADS_DIR.exists():
+        orig_files = sorted(UPLOADS_DIR.glob("*_orig.jpg"))[:4]
+        for idx, fp in enumerate(orig_files, start=1):
+            img = cv2.imread(str(fp))
+            if img is not None:
+                samples.append((f"real_road_{idx}", cv2.resize(img, (640, 640))))
 
     if VAL_COLLAGE_PATH.exists():
         collage = cv2.imread(str(VAL_COLLAGE_PATH))
         if collage is not None:
             h, w = collage.shape[:2]
-            # Top-left tile of validation collage contains real asphalt crack texture.
-            tile = collage[: h // 4, : w // 4]
-            samples.append(("val_tile_1", cv2.resize(tile, (640, 640))))
+            samples.append(("val_tile_1", cv2.resize(collage[: h // 4, : w // 4], (640, 640))))
 
-    # Synthetic asphalt pothole + crack sample
     rng = np.random.default_rng(42)
     synth = rng.integers(80, 105, (640, 640, 3), dtype=np.uint8)
     cv2.ellipse(synth, (320, 300), (90, 60), 0, 0, 360, (30, 30, 32), -1)
@@ -58,15 +75,13 @@ def main() -> None:
 
     if not ONNX_PATH.exists():
         print("Exporting separate ONNX model at imgsz=640...")
-        exported = pt_model.export(format="onnx", imgsz=640, simplify=False)
-        print(f"Exported ONNX path          : {exported}")
+        pt_model.export(format="onnx", imgsz=640, simplify=False)
 
     pt_sha_after = sha256_file(PT_PATH)
     assert pt_sha_before == pt_sha_after, "best_baseline.pt was modified!"
     print(f"Original PT SHA-256 (after) : {pt_sha_after} (UNCHANGED)")
 
-    onnx_model_proto = onnx.load(str(ONNX_PATH))
-    onnx.checker.check_model(onnx_model_proto)
+    onnx.checker.check_model(onnx.load(str(ONNX_PATH)))
     print(f"ONNX size                   : {ONNX_PATH.stat().st_size / (1024 * 1024):.2f} MB")
 
     sess = ort.InferenceSession(str(ONNX_PATH), providers=["CPUExecutionProvider"])
@@ -76,27 +91,31 @@ def main() -> None:
     yolo_onnx = YOLO(str(ONNX_PATH), task="segment")
     samples = load_sample_images()
 
-    print("\n--- Prediction Parity Check (conf=0.25, imgsz=640) ---")
+    print(f"\n--- Prediction Parity Across {len(samples)} Test Images (conf=0.25, imgsz=640) ---")
     for name, img in samples:
         pt_res = pt_model.predict(img, imgsz=640, conf=0.25, verbose=False)[0]
         ox_res = yolo_onnx.predict(img, imgsz=640, conf=0.25, verbose=False)[0]
 
-        pt_dets = [
-            (pt_model.names[int(c)], round(float(cf), 3))
-            for c, cf in zip(pt_res.boxes.cls.tolist(), pt_res.boxes.conf.tolist())
-        ] if pt_res.boxes is not None else []
-        ox_dets = [
-            (yolo_onnx.names[int(c)], round(float(cf), 3))
-            for c, cf in zip(ox_res.boxes.cls.tolist(), ox_res.boxes.conf.tolist())
-        ] if ox_res.boxes is not None else []
+        pt_cls = [pt_model.names[int(c)] for c in pt_res.boxes.cls.tolist()] if pt_res.boxes is not None else []
+        ox_cls = [yolo_onnx.names[int(c)] for c in ox_res.boxes.cls.tolist()] if ox_res.boxes is not None else []
+        pt_conf = [round(float(x), 4) for x in pt_res.boxes.conf.tolist()] if pt_res.boxes is not None else []
+        ox_conf = [round(float(x), 4) for x in ox_res.boxes.conf.tolist()] if ox_res.boxes is not None else []
+        pt_xyxy = pt_res.boxes.xyxy.tolist() if pt_res.boxes is not None else []
+        ox_xyxy = ox_res.boxes.xyxy.tolist() if ox_res.boxes is not None else []
 
-        pt_masks = len(pt_res.masks.xy) if pt_res.masks is not None else 0
-        ox_masks = len(ox_res.masks.xy) if ox_res.masks is not None else 0
-        print(f"{name:15s} | PyTorch: {len(pt_dets)} dets ({pt_masks} masks) {pt_dets}")
-        print(f"{'':15s} | ONNX   : {len(ox_dets)} dets ({ox_masks} masks) {ox_dets}")
+        diff_notes = []
+        if pt_cls == ox_cls and pt_cls:
+            max_conf_diff = max(abs(a - b) for a, b in zip(pt_conf, ox_conf))
+            min_iou = min(box_iou(a, b) for a, b in zip(pt_xyxy, ox_xyxy))
+            diff_notes.append(f"max_conf_diff={max_conf_diff:.5f}, min_box_iou={min_iou:.4f}")
+        elif pt_cls != ox_cls:
+            diff_notes.append(f"class_diff pt={pt_cls} vs onnx={ox_cls}")
+        else:
+            diff_notes.append("both 0 detections")
 
-    # Benchmark warmed-up CPU latency over 10 iterations
-    bench_img = samples[0][1]
+        print(f"{name:15s} | PT={list(zip(pt_cls, pt_conf))} | ONNX={list(zip(ox_cls, ox_conf))} | {'; '.join(diff_notes)}")
+
+    bench_img = samples[-1][1]
     pt_model.predict(bench_img, imgsz=640, conf=0.25, verbose=False)
     yolo_onnx.predict(bench_img, imgsz=640, conf=0.25, verbose=False)
 

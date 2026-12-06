@@ -30,6 +30,7 @@ from backend.config import (
 )
 from backend.database import get_db, init_db
 from backend.inference import InferenceResult, RoadDamageSegmenter
+from backend.privacy import PrivacyProcessingError
 from backend.repository import (
     create_report_record,
     delete_report_record,
@@ -146,6 +147,11 @@ def _run_segmentation(
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except PrivacyProcessingError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Privacy processing failed; upload rejected so no unblurred image was saved.",
+        ) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
@@ -188,6 +194,8 @@ def _to_predict_response(result: InferenceResult) -> PredictResponse:
         estimated_severity_score=sev.score,
         estimated_severity_level=sev.level,
         severity_is_estimated=True,
+        severity_coverage_pct=sev.total_coverage_pct,
+        severity_basis=sev.basis,
         privacy_applied=result.privacy_applied,
         faces_blurred=result.faces_blurred,
         plates_blurred=result.plates_blurred,
@@ -430,7 +438,7 @@ async def create_manual_report(
     )
 
     orig_name, ann_name = _persist_report_media(result)
-    report = create_report_record(
+    report, idempotent_hit = create_report_record(
         db=db,
         result=result,
         original_filename=orig_name,
@@ -444,6 +452,9 @@ async def create_manual_report(
         preferred_damage_type=preferred_damage_type,
         client_report_id=client_report_id,
     )
+    if idempotent_hit:
+        for fn in (orig_name, ann_name):
+            (UPLOADS_DIR / fn).unlink(missing_ok=True)
     return serialize_report(report)
 
 

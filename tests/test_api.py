@@ -358,8 +358,11 @@ def test_road_health_map_clustering_and_filters(client, monkeypatch: pytest.Monk
             data={"latitude": f"12.9716{i}", "longitude": "77.59460", "location_source": "gps"},
         )
         assert r.status_code == 201
-        assert r.json()["severity_is_estimated"] is True
-        assert r.json()["estimated_severity_level"] in {"High", "Critical"}
+        created_rep = r.json()
+        assert created_rep["severity_is_estimated"] is True
+        assert created_rep["estimated_severity_level"] in {"High", "Critical"}
+        assert created_rep["severity_coverage_pct"] == pytest.approx(13.0)
+        assert "Estimated (not ground truth)" in (created_rep["severity_basis"] or "")
 
     r_no_gps = test_client.post(
         "/api/reports",
@@ -425,6 +428,68 @@ def test_privacy_blur_plates_faces_and_storage(client):
     clean_road = np.full((320, 320, 3), 90, dtype=np.uint8)
     clean_res = privacy_protector.anonymize(clean_road)
     assert clean_res.image_bgr.shape == (320, 320, 3)
+    assert clean_res.privacy_applied is True
+    assert clean_res.faces_blurred == 0
+    assert clean_res.plates_blurred == 0
+
+
+def test_privacy_face_blur_and_failsafe_rejection(client, monkeypatch: pytest.MonkeyPatch):
+    """Verify face blurring and strict fail-safe: failures never save or expose unblurred images."""
+    import cv2
+    from backend.privacy import PrivacyProcessingError, privacy_protector
+
+    test_client, uploads_dir = client
+    img = np.full((480, 640, 3), 100, dtype=np.uint8)
+    # High-contrast region representing a detected face bbox
+    cv2.rectangle(img, (180, 90), (280, 210), (220, 190, 170), -1)
+    cv2.circle(img, (210, 135), 8, (20, 20, 20), -1)
+    cv2.circle(img, (250, 135), 8, (20, 20, 20), -1)
+    ok, enc = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+    assert ok
+    img_bytes = enc.tobytes()
+
+    # 1. Simulate detected face box returned by YuNet detector -> must blur & record faces_blurred=1
+    monkeypatch.setattr(privacy_protector, "_detect_faces", lambda _bgr: [(180, 90, 100, 120)])
+    monkeypatch.setattr(privacy_protector, "_detect_plates", lambda _bgr: [])
+
+    res = test_client.post(
+        "/api/reports",
+        files={"file": ("face_road.jpg", img_bytes, "image/jpeg")},
+        data={"privacy_blur": "true", "conf": "0.25"},
+    )
+    assert res.status_code == 201
+    created = res.json()
+    assert created["privacy_applied"] is True
+    assert created["faces_blurred"] == 1
+    assert created["plates_blurred"] == 0
+    orig_path = uploads_dir / created["original_image_url"].split("/media/")[-1]
+    saved_orig = cv2.imread(str(orig_path))
+    assert not np.array_equal(saved_orig[100:200, 190:270], img[100:200, 190:270])
+
+    # Clear created report before fail-safe test
+    assert test_client.delete(f"/api/reports/{created['id']}").status_code == 204
+    assert len(list(uploads_dir.iterdir())) == 0
+
+    # 2. Simulate detector failure -> upload MUST be rejected (503) and NO files saved
+    def _fail_detect(_bgr):
+        raise PrivacyProcessingError("Simulated YuNet failure")
+
+    monkeypatch.setattr(privacy_protector, "_detect_faces", _fail_detect)
+
+    fail_report = test_client.post(
+        "/api/reports",
+        files={"file": ("face_road.jpg", img_bytes, "image/jpeg")},
+        data={"privacy_blur": "true", "conf": "0.25"},
+    )
+    assert fail_report.status_code == 503
+    assert len(list(uploads_dir.iterdir())) == 0
+    assert test_client.get("/api/reports").json()["count"] == 0
+
+    fail_predict = test_client.post(
+        "/api/predict?privacy_blur=true",
+        files={"file": ("face_road.jpg", img_bytes, "image/jpeg")},
+    )
+    assert fail_predict.status_code == 503
 
 
 def test_offline_sync_idempotency_and_pwa_assets(client):
@@ -436,6 +501,20 @@ def test_offline_sync_idempotency_and_pwa_assets(client):
     sw_res = test_client.get("/sw.js")
     assert sw_res.status_code == 200
     assert sw_res.headers.get("service-worker-allowed") == "/"
+
+    for asset in [
+        "/",
+        "/manifest.json",
+        "/css/styles.css",
+        "/js/api.js",
+        "/js/app.js",
+        "/js/camera.js",
+        "/js/dashboard.js",
+        "/js/geo.js",
+        "/js/live_tracker.js",
+        "/js/offline_db.js",
+    ]:
+        assert test_client.get(asset).status_code == 200, f"PWA shell asset failed: {asset}"
 
     # First sync attempt
     r1 = test_client.post(
@@ -469,6 +548,54 @@ def test_offline_sync_idempotency_and_pwa_assets(client):
     d2 = r2.json()
     assert d2["id"] == d1["id"]
     assert len(list(uploads_dir.iterdir())) == media_count_after_first
+
+
+def test_concurrent_offline_sync_race_handling(client, monkeypatch: pytest.MonkeyPatch):
+    """Verify concurrent retries and IntegrityError races return the single existing report safely."""
+    from concurrent.futures import ThreadPoolExecutor
+    from backend import repository
+
+    test_client, uploads_dir = client
+    img_bytes = _make_road_test_image()
+
+    # 1. Simulate 3 concurrent offline sync posts with identical client_report_id
+    def _post_once(_idx: int):
+        return test_client.post(
+            "/api/reports",
+            files={"file": ("race.jpg", img_bytes, "image/jpeg")},
+            data={
+                "client_report_id": "offline-race-uuid-999",
+                "source": "offline_sync",
+                "latitude": "12.9716",
+                "longitude": "77.5946",
+                "location_source": "gps",
+            },
+        )
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        responses = list(pool.map(_post_once, range(3)))
+
+    assert all(r.status_code == 201 for r in responses)
+    ids = {r.json()["id"] for r in responses}
+    assert len(ids) == 1
+    assert test_client.get("/api/reports").json()["count"] == 1
+    assert len(list(uploads_dir.iterdir())) == 2  # Exactly 1 _orig.jpg + 1 _seg.jpg
+
+    # 2. Force pre-check miss so DB UNIQUE constraint IntegrityError branch is exercised directly
+    original_find = repository.find_by_client_report_id
+    calls = {"n": 0}
+
+    def _miss_first_find(db, cid):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return None
+        return original_find(db, cid)
+
+    monkeypatch.setattr(repository, "find_by_client_report_id", _miss_first_find)
+    r_race = _post_once(99)
+    assert r_race.status_code == 201
+    assert r_race.json()["id"] == next(iter(ids))
+    assert len(list(uploads_dir.iterdir())) == 2
 
 
 def test_onnx_export_parity_and_pt_integrity():

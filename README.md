@@ -1,8 +1,13 @@
 # BeRAM — Real-Time Road Damage Detection & Automatic Reporting System
 
-Mobile-first AI road infrastructure monitoring platform powered by a custom-trained **YOLOv8 segmentation model** (`models/best_baseline.pt`) for real-time **pothole** and **crack** segmentation, multi-frame object tracking, GPS capture, duplicate-safe automatic damage registration, SQLite persistence, and an interactive administrative dashboard & map.
+> [!IMPORTANT]
+> ### 🌐 Live Deployed Application (Render)
+> - **Live Web App (Mobile & Desktop)**: **https://beram-road-damage.onrender.com/**
+> - **Interactive API Docs (Swagger)**: https://beram-road-damage.onrender.com/docs
+> - **Health Check**: https://beram-road-damage.onrender.com/api/health
+> - **Video Demo & Application/Model Walkthrough**: [Watch Demo & Summary Video on Google Drive](https://drive.google.com/file/d/1CVQwqSKGjXFAE5DqXLb5a4qZMoDfC7rM/view?usp=sharing)
 
-**Video Demo & Application/Model Walkthrough**: [Watch Demo & Summary Video on Google Drive](https://drive.google.com/file/d/1CVQwqSKGjXFAE5DqXLb5a4qZMoDfC7rM/view?usp=sharing)
+Mobile-first AI road infrastructure monitoring platform powered by a custom-trained **YOLOv8 segmentation model** (`models/best_baseline.pt`) for real-time **pothole** and **crack** segmentation, multi-frame object tracking, GPS capture, duplicate-safe automatic damage registration, SQLite persistence, and an interactive administrative dashboard & map.
 
 ---
 

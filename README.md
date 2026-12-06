@@ -301,11 +301,11 @@ python scripts/benchmark_onnx.py
    - Verified across Desktop (`1280×800`), Tablet (`768×1024`), and Mobile (`375×812`) viewports with zero page-level horizontal overflow, `>= 44px` mobile touch targets, responsive map height, and touch-friendly card layouts.
 
 ### Partially implemented or experimental
-1. **ONNX Export & CPU Benchmark (`models/best_baseline.onnx`, `scripts/benchmark_onnx.py`)**:
-   - Exported a separate `models/best_baseline.onnx` (`45.15 MB`, opset 18, input `[1, 3, 640, 640]`) while keeping `models/best_baseline.pt` (`22.74 MB`, SHA-256 `83ec49ac...`) completely unmodified.
-   - Verified `onnx.checker` and `onnxruntime 1.31.0` CPU execution across **6 identical test images** (`4` real captured road photos + `1` validation tile + `1` synthetic road): **exact prediction parity** (`max_conf_diff = 0.00000`, `min_box_iou = 1.0000`).
-   - **10-Run Warmed CPU Latency (`Intel Core i5-12450H`, 12 logical cores, `imgsz=640`)**: ONNX Runtime avg **150.8 ms (6.63 FPS)** vs PyTorch avg **340.1 ms (2.94 FPS)**.
-   - Remains experimental for server/edge Python acceleration; browser WASM (`onnxruntime-web`) on-phone execution was **not** implemented or tested because downloading `45.15 MB` weights + WASM runtime on mobile connections is heavier than streaming ~25 KB JPEG frames to FastAPI.
+1. **ONNX Export & Server-Side CPU Benchmark (`models/best_baseline.onnx`, `scripts/benchmark_onnx.py`)**:
+   - Exported a separate FP32 `models/best_baseline.onnx` (`45.15 MB`, opset `18`, input `[1, 3, 640, 640]`, outputs `[1, 38, 8400]` and `[1, 32, 160, 160]`) while keeping `models/best_baseline.pt` (`22.74 MB`, SHA-256 `83ec49acd1088eed2fa7ca2795376d0c84c19ba599858f6192c3becaf26b9155`) completely unmodified.
+   - Verified `onnxruntime 1.31.0` (`CPUExecutionProvider`) execution across **6 identical test images** (`4` real captured road photos + `1` validation tile + `1` synthetic road; `5` pothole-positive frames + `1` negative frame): **exact prediction parity** across classes, confidences, bounding boxes, and segmentation masks (`max_conf_diff = 0.00000`, `min_box_iou = 1.0000`, `min_mask_iou = 1.0000`, `max_mask_area_diff = 0px`; note: none of the 6 test images contained a `crack` prediction).
+   - **10-Run Warmed Server CPU Latency (`Intel Core i5-12450H`, 12 logical cores, `imgsz=640`)**: ONNX Runtime avg **147.7 ms (6.77 FPS)** vs PyTorch avg **349.5 ms (2.86 FPS)**.
+   - **Server-Side ONNX vs Mobile On-Device Inference**: This benchmark reflects **server-side / laptop CPU execution via Python `onnxruntime` only**. Browser/mobile on-device inference (`onnxruntime-web` WASM or native mobile runner) was **not** implemented or tested on a phone; the PWA streams captured JPEG frames to the FastAPI backend for server-side inference.
 
 ### Not implemented, with reason
 1. **TFLite Conversion & Native On-Phone Inference**:

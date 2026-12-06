@@ -90,6 +90,7 @@ def test_health_model_info_and_frontend(client):
     assert payload["model_task"] == "segment"
     assert payload["classes"] == {"0": "pothole", "1": "crack"}
     assert payload["database_ok"] is True
+    assert payload["privacy_detectors_loaded"] is True
 
     info_res = test_client.get("/api/model-info")
     assert info_res.status_code == 200

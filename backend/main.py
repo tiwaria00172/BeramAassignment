@@ -30,7 +30,7 @@ from backend.config import (
 )
 from backend.database import get_db, init_db
 from backend.inference import InferenceResult, RoadDamageSegmenter
-from backend.privacy import PrivacyProcessingError
+from backend.privacy import PrivacyProcessingError, privacy_protector
 from backend.repository import (
     create_report_record,
     delete_report_record,
@@ -63,8 +63,9 @@ segmenter = RoadDamageSegmenter(model_path=MODEL_PATH)
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    """Initialize SQLite schema and load + warm up the trained YOLOv8 segmentation model."""
+    """Initialize SQLite schema, privacy models, and YOLOv8 segmentation model."""
     init_db()
+    privacy_protector.warmup()
     segmenter.load()
     yield
 
@@ -260,6 +261,7 @@ def health_check(db: Session = Depends(get_db)) -> HealthResponse:
         classes=segmenter.classes,
         baseline_metrics=MODEL_BASELINE_METRICS,
         database_ok=db_ok,
+        privacy_detectors_loaded=privacy_protector.is_ready,
     )
 
 

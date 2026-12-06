@@ -40,6 +40,17 @@ def box_iou(a: list[float], b: list[float]) -> float:
     return inter / (area_a + area_b - inter)
 
 
+def mask_iou_and_area_diff(pt_mask: np.ndarray, ox_mask: np.ndarray) -> tuple[float, float]:
+    """Compute binary mask IoU and pixel area delta between PyTorch and ONNX segmentation masks."""
+    pt_bin = pt_mask > 0.5
+    ox_bin = ox_mask > 0.5
+    inter = float(np.logical_and(pt_bin, ox_bin).sum())
+    union = float(np.logical_or(pt_bin, ox_bin).sum())
+    iou = 1.0 if union == 0 else inter / union
+    area_diff = abs(float(pt_bin.sum()) - float(ox_bin.sum()))
+    return iou, area_diff
+
+
 def load_sample_images() -> list[tuple[str, np.ndarray]]:
     """Load up to 4 real captured road images from data/uploads/ plus synthetic & val samples."""
     samples: list[tuple[str, np.ndarray]] = []
@@ -102,12 +113,23 @@ def main() -> None:
         ox_conf = [round(float(x), 4) for x in ox_res.boxes.conf.tolist()] if ox_res.boxes is not None else []
         pt_xyxy = pt_res.boxes.xyxy.tolist() if pt_res.boxes is not None else []
         ox_xyxy = ox_res.boxes.xyxy.tolist() if ox_res.boxes is not None else []
+        pt_masks = pt_res.masks.data.cpu().numpy() if pt_res.masks is not None else np.empty((0,))
+        ox_masks = ox_res.masks.data.cpu().numpy() if ox_res.masks is not None else np.empty((0,))
 
         diff_notes = []
         if pt_cls == ox_cls and pt_cls:
             max_conf_diff = max(abs(a - b) for a, b in zip(pt_conf, ox_conf))
             min_iou = min(box_iou(a, b) for a, b in zip(pt_xyxy, ox_xyxy))
-            diff_notes.append(f"max_conf_diff={max_conf_diff:.5f}, min_box_iou={min_iou:.4f}")
+            mask_pairs = [
+                mask_iou_and_area_diff(pt_masks[i], ox_masks[i])
+                for i in range(min(len(pt_masks), len(ox_masks)))
+            ]
+            min_mask_iou = min(m[0] for m in mask_pairs) if mask_pairs else 0.0
+            max_area_diff = max(m[1] for m in mask_pairs) if mask_pairs else 0.0
+            diff_notes.append(
+                f"max_conf_diff={max_conf_diff:.5f}, min_box_iou={min_iou:.4f}, "
+                f"min_mask_iou={min_mask_iou:.4f}, max_mask_area_diff={max_area_diff:.0f}px"
+            )
         elif pt_cls != ox_cls:
             diff_notes.append(f"class_diff pt={pt_cls} vs onnx={ox_cls}")
         else:

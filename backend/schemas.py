@@ -58,6 +58,7 @@ class HealthResponse(BaseModel):
     classes: dict[int, str] = Field(default_factory=dict)
     baseline_metrics: dict[str, float | str]
     database_ok: bool
+    privacy_detectors_loaded: bool = False
 
 
 class ModelInfoResponse(BaseModel):

@@ -86,6 +86,17 @@ class PrivacyProtector:
         self._plate_input_name: str | None = None
         self._lock = threading.Lock()
 
+    @property
+    def is_ready(self) -> bool:
+        """Return True when both YuNet face detector and YOLOv9-t plate session are initialized."""
+        return self._face_detector is not None and self._plate_session is not None
+
+    def warmup(self) -> None:
+        """Initialize both privacy models at startup so readiness can be verified immediately."""
+        with self._lock:
+            self._get_face_detector(320, 320)
+            self._get_plate_session()
+
     def _get_face_detector(self, width: int, height: int):
         """Lazily initialize OpenCV YuNet face detector and update input dimensions."""
         if not self.yunet_path.exists():

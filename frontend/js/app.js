@@ -15,6 +15,13 @@ import { CameraController } from "./camera.js";
 import { DashboardController } from "./dashboard.js";
 import { GeoTracker } from "./geo.js";
 import { FrameObjectTracker } from "./live_tracker.js";
+import {
+  clearSyncedOfflineReports,
+  generateClientReportId,
+  listOfflineReports,
+  saveOfflineReport,
+  updateOfflineReport,
+} from "./offline_db.js";
 
 const SETTINGS_STORAGE_KEY = "beram_v2_settings";
 
@@ -23,6 +30,7 @@ function loadSettings() {
     confThreshold: 0.25,
     confirmFrames: 3,
     autoRegister: true,
+    privacyBlur: true,
     liveImgSize: 480,
     jpegQuality: 0.72,
     duplicateRadiusM: 15,
@@ -137,6 +145,7 @@ function syncSettingsControls() {
   document.getElementById("setConfInput").value = String(settings.confThreshold);
   document.getElementById("setConfirmInput").value = String(settings.confirmFrames);
   document.getElementById("setAutoRegInput").checked = settings.autoRegister;
+  document.getElementById("setPrivacyBlurInput").checked = settings.privacyBlur;
   document.getElementById("setImgSizeInput").value = String(settings.liveImgSize);
   document.getElementById("setJpegQualityInput").value = String(settings.jpegQuality);
   document.getElementById("setDupRadiusInput").value = String(settings.duplicateRadiusM);
@@ -206,6 +215,7 @@ async function handleAutoRegistration(blob, enrichedDetections) {
       conf: settings.confThreshold,
       duplicateRadiusM: settings.duplicateRadiusM,
       duplicateWindowS: settings.duplicateWindowS,
+      privacyBlur: settings.privacyBlur,
     })
       .then((res) => {
         track.registered = true;
@@ -427,7 +437,13 @@ manualFileInput.addEventListener("change", async (e) => {
   manualPreviewImg.classList.remove("hidden");
   manualAnalyzeBtn.disabled = false;
   manualSubmitBtn.disabled = false;
-  await runManualPrediction();
+  document.getElementById("manualSaveOfflineBtn").disabled = false;
+  if (navigator.onLine) {
+    await runManualPrediction();
+  } else {
+    manualResultSummary.textContent = "Offline mode: AI segmentation will run automatically when synced.";
+    manualFeedback.textContent = "Offline detected. Tap Save Offline (or Submit Report) to queue locally.";
+  }
   manualFileInput.value = "";
 });
 
@@ -443,14 +459,18 @@ async function runManualPrediction() {
     const res = await predictImage(state.manualBlob, {
       conf: Number(manualConfSlider.value),
       imgsz: 640,
+      privacyBlur: settings.privacyBlur,
     });
     state.manualAnnotatedB64 = res.annotated_image_base64;
     state.manualShowingMask = true;
     manualPreviewImg.src = state.manualAnnotatedB64;
     manualViewMaskBtn.disabled = false;
     manualViewOrigBtn.disabled = false;
+    const blurInfo = res.privacy_applied
+      ? ` · Blur(faces:${res.faces_blurred}, plates:${res.plates_blurred})`
+      : "";
     manualResultSummary.textContent =
-      `Detected ${res.pothole_count} pothole(s), ${res.crack_count} crack(s) in ${res.inference_time_ms} ms.`;
+      `Detected ${res.pothole_count} pothole(s), ${res.crack_count} crack(s) · Est. Severity: ${res.estimated_severity_level} (${res.estimated_severity_score}/100) · ${res.inference_time_ms} ms${blurInfo}`;
     manualFeedback.textContent = "Segmentation ready. Submit report to save to database.";
   } catch (err) {
     manualFeedback.textContent = err.message;
@@ -485,6 +505,58 @@ manualGetGpsBtn.addEventListener("click", async () => {
   }
 });
 
+async function queueCurrentReportOffline(reasonMsg = "") {
+  if (!state.manualBlob) return;
+  let coords;
+  try {
+    coords = geo.getManualCoordinates();
+  } catch (err) {
+    manualFeedback.textContent = err.message;
+    return;
+  }
+
+  const clientReportId = generateClientReportId();
+  const damageHint = document.getElementById("manualDamageHint")?.value || "unspecified";
+  const record = {
+    client_report_id: clientReportId,
+    damage_type: damageHint,
+    imageBlob: state.manualBlob,
+    latitude: coords.latitude,
+    longitude: coords.longitude,
+    gps_accuracy_m: coords.gpsAccuracyM,
+    location_source: coords.locationSource,
+    location_status: coords.latitude !== null ? "captured" : "awaiting_location",
+    notes: manualNotesInput.value.trim(),
+    conf: Number(manualConfSlider.value),
+    privacy_blur: settings.privacyBlur,
+    created_at: new Date().toISOString(),
+    sync_status: "pending",
+    error_message: null,
+    server_report_id: null,
+  };
+
+  await saveOfflineReport(record);
+  manualNotesInput.value = "";
+  const gpsNotice = coords.latitude === null
+    ? " GPS unavailable — saved as awaiting location (no coordinates invented)."
+    : "";
+  manualFeedback.textContent = `${reasonMsg ? `${reasonMsg} ` : ""}Queued offline (${clientReportId}).${gpsNotice}`;
+
+  if ("serviceWorker" in navigator && "SyncManager" in window) {
+    try {
+      const reg = await navigator.serviceWorker.ready;
+      await reg.sync.register("beram-sync-reports");
+    } catch {
+      // Foreground online listener fallback handles sync reliably.
+    }
+  }
+  await renderOfflineQueue();
+}
+
+document.getElementById("manualSaveOfflineBtn")?.addEventListener("click", () => {
+  queueCurrentReportOffline("Saved locally in IndexedDB.");
+});
+
 manualSubmitBtn.addEventListener("click", async () => {
   if (!state.manualBlob) return;
   let coords;
@@ -495,8 +567,14 @@ manualSubmitBtn.addEventListener("click", async () => {
     return;
   }
 
+  if (!navigator.onLine) {
+    await queueCurrentReportOffline("Device is offline.");
+    return;
+  }
+
   manualSubmitBtn.disabled = true;
   manualFeedback.textContent = "Submitting report to database...";
+  const clientReportId = generateClientReportId();
   try {
     const report = await createManualReport({
       imageBlob: state.manualBlob,
@@ -506,17 +584,191 @@ manualSubmitBtn.addEventListener("click", async () => {
       locationSource: coords.locationSource,
       notes: manualNotesInput.value.trim(),
       conf: Number(manualConfSlider.value),
+      privacyBlur: settings.privacyBlur,
+      clientReportId,
+      source: "manual_upload",
     });
     manualNotesInput.value = "";
     manualFeedback.textContent =
       `Saved Report #${report.id} (${report.damage_type}, ${report.location_status}).`;
     dashboard.refreshOverview();
   } catch (err) {
-    manualFeedback.textContent = err.message;
+    if (!navigator.onLine || err instanceof TypeError) {
+      await queueCurrentReportOffline("Network unavailable during upload.");
+    } else {
+      manualFeedback.textContent = err.message;
+    }
   } finally {
     manualSubmitBtn.disabled = false;
   }
 });
+
+// Offline Queue Rendering & Synchronization
+let syncInProgress = false;
+
+async function syncSingleOfflineItem(item) {
+  try {
+    const report = await createManualReport({
+      imageBlob: item.imageBlob,
+      latitude: item.latitude,
+      longitude: item.longitude,
+      gpsAccuracyM: item.gps_accuracy_m,
+      locationSource: item.location_source,
+      notes: item.notes,
+      conf: item.conf || settings.confThreshold,
+      privacyBlur: item.privacy_blur ?? settings.privacyBlur,
+      clientReportId: item.client_report_id,
+      source: "offline_sync",
+      preferredDamageType: item.damage_type,
+    });
+    await updateOfflineReport(item.client_report_id, {
+      sync_status: "synced",
+      error_message: null,
+      server_report_id: report.id,
+    });
+    pushToast(`Synced offline report -> Server Report #${report.id}`, "success");
+    return true;
+  } catch (err) {
+    await updateOfflineReport(item.client_report_id, {
+      sync_status: "failed",
+      error_message: err.message || "Sync failed",
+    });
+    return false;
+  }
+}
+
+async function syncPendingReports() {
+  if (syncInProgress || !navigator.onLine) return;
+  syncInProgress = true;
+  try {
+    const items = await listOfflineReports();
+    const toSync = items.filter((i) => i.sync_status === "pending" || i.sync_status === "failed");
+    if (!toSync.length) return;
+
+    let syncedAny = false;
+    for (const item of toSync) {
+      const ok = await syncSingleOfflineItem(item);
+      if (ok) syncedAny = true;
+    }
+    await renderOfflineQueue();
+    if (syncedAny) {
+      dashboard.refreshOverview();
+    }
+  } finally {
+    syncInProgress = false;
+  }
+}
+
+async function renderOfflineQueue() {
+  const container = document.getElementById("offlineQueueList");
+  const pendingBadge = document.getElementById("headerPendingBadge");
+  if (!container) return;
+
+  let items = [];
+  try {
+    items = await listOfflineReports();
+  } catch {
+    container.innerHTML = `<div class="muted-note">IndexedDB offline queue unavailable.</div>`;
+    return;
+  }
+
+  const pendingCount = items.filter((i) => i.sync_status === "pending" || i.sync_status === "failed").length;
+  if (pendingBadge) {
+    pendingBadge.textContent = `Pending Sync: ${pendingCount}`;
+    pendingBadge.className = `status-pill ${pendingCount > 0 ? "status-error" : ""}`.trim();
+  }
+
+  container.innerHTML = "";
+  if (!items.length) {
+    container.innerHTML = `<div class="muted-note">No offline reports queued.</div>`;
+    return;
+  }
+
+  items.forEach((item) => {
+    const row = document.createElement("div");
+    row.className = "offline-item";
+    const thumb = document.createElement("img");
+    thumb.alt = "Offline capture";
+    if (item.imageBlob) {
+      thumb.src = URL.createObjectURL(item.imageBlob);
+    }
+
+    const body = document.createElement("div");
+    body.className = "offline-item-body";
+    const statusLabel =
+      item.sync_status === "synced"
+        ? `Synced (#${item.server_report_id})`
+        : item.sync_status === "failed"
+          ? `Failed: ${item.error_message || "Retry needed"}`
+          : "Pending Sync";
+    const gpsText = item.latitude !== null ? `${item.latitude.toFixed(4)}, ${item.longitude.toFixed(4)}` : "Awaiting Location";
+
+    const title = document.createElement("div");
+    title.innerHTML = `<strong>${item.damage_type}</strong> · <span class="badge ${
+      item.sync_status === "synced" ? "badge-resolved" : item.sync_status === "failed" ? "badge-rejected" : "badge-pending"
+    }">${statusLabel}</span>`;
+    const sub = document.createElement("div");
+    sub.className = "muted-note";
+    sub.textContent = `${gpsText} · ${new Date(item.created_at).toLocaleString()}`;
+    body.append(title, sub);
+
+    row.append(thumb, body);
+
+    if (item.sync_status !== "synced") {
+      const retryBtn = document.createElement("button");
+      retryBtn.type = "button";
+      retryBtn.className = "btn btn-small btn-primary";
+      retryBtn.textContent = "Retry";
+      retryBtn.addEventListener("click", async () => {
+        retryBtn.disabled = true;
+        await syncSingleOfflineItem(item);
+        await renderOfflineQueue();
+        dashboard.refreshOverview();
+      });
+      row.appendChild(retryBtn);
+    }
+
+    container.appendChild(row);
+  });
+}
+
+document.getElementById("syncQueueNowBtn")?.addEventListener("click", syncPendingReports);
+document.getElementById("clearSyncedBtn")?.addEventListener("click", async () => {
+  await clearSyncedOfflineReports();
+  await renderOfflineQueue();
+});
+
+function updateNetworkBadge() {
+  const badge = document.getElementById("headerNetworkBadge");
+  if (!badge) return;
+  if (navigator.onLine) {
+    badge.textContent = "Online";
+    badge.className = "status-pill status-ok";
+  } else {
+    badge.textContent = "Offline Mode";
+    badge.className = "status-pill status-error";
+  }
+}
+
+window.addEventListener("online", () => {
+  updateNetworkBadge();
+  checkSystemHealth();
+  syncPendingReports();
+});
+window.addEventListener("offline", updateNetworkBadge);
+
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker
+    .register("/sw.js", { scope: "/" })
+    .catch(() => {
+      // Service worker registration non-fatal if restricted in browser environment
+    });
+  navigator.serviceWorker.addEventListener("message", (event) => {
+    if (event.data?.type === "BERAM_TRIGGER_SYNC") {
+      syncPendingReports();
+    }
+  });
+}
 
 // Reports & Map filter events
 ["repTypeFilter", "repStatusFilter", "repSourceFilter", "repSortBy", "repSortDir"].forEach((id) => {
@@ -525,6 +777,9 @@ manualSubmitBtn.addEventListener("click", async () => {
 document.getElementById("repSearchBtn")?.addEventListener("click", () => dashboard.refreshReportsTable());
 document.getElementById("repRefreshBtn")?.addEventListener("click", () => dashboard.refreshReportsTable());
 document.getElementById("mapApplyBtn")?.addEventListener("click", () => dashboard.refreshMap());
+["mapTypeFilter", "mapSeverityFilter", "mapStatusFilter", "mapToggleClusters", "mapToggleMarkers"].forEach((id) => {
+  document.getElementById(id)?.addEventListener("change", () => dashboard.refreshMap());
+});
 document.getElementById("overviewRefreshBtn")?.addEventListener("click", () => dashboard.refreshOverview());
 document.getElementById("analyticsRefreshBtn")?.addEventListener("click", () => dashboard.refreshAnalytics());
 
@@ -533,6 +788,7 @@ document.getElementById("saveSettingsBtn")?.addEventListener("click", () => {
   settings.confThreshold = Number(document.getElementById("setConfInput").value);
   settings.confirmFrames = Number(document.getElementById("setConfirmInput").value);
   settings.autoRegister = document.getElementById("setAutoRegInput").checked;
+  settings.privacyBlur = document.getElementById("setPrivacyBlurInput").checked;
   settings.liveImgSize = Number(document.getElementById("setImgSizeInput").value);
   settings.jpegQuality = Number(document.getElementById("setJpegQualityInput").value);
   settings.duplicateRadiusM = Number(document.getElementById("setDupRadiusInput").value);
@@ -544,5 +800,7 @@ document.getElementById("saveSettingsBtn")?.addEventListener("click", () => {
 
 // Initialize app
 syncSettingsControls();
+updateNetworkBadge();
 checkSystemHealth();
 dashboard.refreshOverview();
+renderOfflineQueue().then(() => syncPendingReports());

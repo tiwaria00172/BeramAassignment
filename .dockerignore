@@ -8,6 +8,10 @@ venv/
 env/
 data/
 tests/
+scripts/
+training_outputs/
+models/best.pt
+models/best_baseline.onnx
 FINAL_SUMMARY.txt
 README.md
 predict.py

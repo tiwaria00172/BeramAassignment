@@ -19,7 +19,10 @@ from backend.schemas import (
     DistributionItem,
     ReportOut,
     ReportUpdateRequest,
+    RoadHealthClusterOut,
+    RoadHealthMapResponse,
 )
+from backend.severity import cluster_geotagged_reports, estimate_visual_severity
 from backend.tracker import find_duplicate_report
 
 
@@ -37,6 +40,18 @@ def serialize_report(report: DamageReport) -> ReportOut:
         )
         for det in report.detections
     ]
+    sev_score = report.estimated_severity_score
+    sev_level = report.estimated_severity_level
+    if (sev_level == "None" or sev_score == 0.0) and report.total_detections > 0:
+        est = estimate_visual_severity(
+            damage_type=report.damage_type,
+            detections=detections,
+            confidence=report.confidence,
+            total_detections=report.total_detections,
+        )
+        sev_score = est.score
+        sev_level = est.level
+
     return ReportOut(
         id=report.id,
         created_at=report.created_at,
@@ -61,6 +76,14 @@ def serialize_report(report: DamageReport) -> ReportOut:
         total_detections=report.total_detections,
         pothole_count=report.pothole_count,
         crack_count=report.crack_count,
+        estimated_severity_score=sev_score,
+        estimated_severity_level=sev_level,
+        severity_is_estimated=True,
+        privacy_applied=bool(report.privacy_applied),
+        faces_blurred=int(report.faces_blurred),
+        plates_blurred=int(report.plates_blurred),
+        privacy_note=report.privacy_note,
+        client_report_id=report.client_report_id,
         detections=detections,
     )
 
@@ -83,6 +106,18 @@ def _derive_primary_damage(
     return best.class_name.lower(), best.confidence
 
 
+def find_by_client_report_id(db: Session, client_report_id: str | None) -> DamageReport | None:
+    """Lookup an existing report by offline idempotency key (`client_report_id`)."""
+    if not client_report_id or not client_report_id.strip():
+        return None
+    stmt = (
+        select(DamageReport)
+        .options(selectinload(DamageReport.detections))
+        .where(DamageReport.client_report_id == client_report_id.strip())
+    )
+    return db.scalars(stmt).first()
+
+
 def create_report_record(
     db: Session,
     result: InferenceResult,
@@ -92,14 +127,26 @@ def create_report_record(
     longitude: float | None,
     gps_accuracy_m: float | None,
     location_source: str,
-    source: Literal["live_camera", "manual_upload"],
+    source: Literal["live_camera", "manual_upload", "offline_sync"],
     notes: str | None = None,
     track_key: str | None = None,
     preferred_damage_type: str | None = None,
+    client_report_id: str | None = None,
 ) -> DamageReport:
     """Persist a new DamageReport and its Detection polygons to SQLite."""
+    clean_client_id = client_report_id.strip() if client_report_id and client_report_id.strip() else None
+    existing = find_by_client_report_id(db, clean_client_id)
+    if existing is not None:
+        return existing
+
     now = datetime.now(timezone.utc)
     damage_type, top_confidence = _derive_primary_damage(result.detections, preferred_damage_type)
+    severity_est = estimate_visual_severity(
+        damage_type=damage_type,
+        detections=result.detections,
+        confidence=top_confidence,
+        total_detections=result.total_detections,
+    )
 
     has_coords = latitude is not None and longitude is not None
     clean_loc_source = location_source if has_coords else "none"
@@ -128,6 +175,13 @@ def create_report_record(
         total_detections=result.total_detections,
         pothole_count=result.pothole_count,
         crack_count=result.crack_count,
+        estimated_severity_score=severity_est.score,
+        estimated_severity_level=severity_est.level,
+        privacy_applied=result.privacy_applied,
+        faces_blurred=result.faces_blurred,
+        plates_blurred=result.plates_blurred,
+        privacy_note=result.privacy_note,
+        client_report_id=clean_client_id,
     )
 
     for det in result.detections:
@@ -235,6 +289,7 @@ def query_reports(
     db: Session,
     damage_type: str = "all",
     status: str = "all",
+    severity: str = "all",
     source: str = "all",
     location_status: str = "all",
     search: str | None = None,
@@ -244,7 +299,7 @@ def query_reports(
     sort_dir: Literal["asc", "desc"] = "desc",
     limit: int = 200,
 ) -> list[DamageReport]:
-    """Query reports with search, category/status/date filters, and ordering."""
+    """Query reports with search, category/status/severity/date filters, and ordering."""
     stmt = select(DamageReport).options(selectinload(DamageReport.detections))
 
     if damage_type == "pothole":
@@ -258,6 +313,8 @@ def query_reports(
 
     if status and status != "all":
         stmt = stmt.where(DamageReport.status == status)
+    if severity and severity != "all":
+        stmt = stmt.where(DamageReport.estimated_severity_level == severity)
     if source and source != "all":
         stmt = stmt.where(DamageReport.source == source)
     if location_status and location_status != "all":
@@ -411,4 +468,78 @@ def get_damage_distribution(db: Session) -> DamageDistributionResponse:
         by_status=_bucket([r.status for r in reports]),
         by_source=_bucket([r.source for r in reports]),
         by_date=_bucket([r.created_at.strftime("%Y-%m-%d") for r in reports]),
+    )
+
+
+def backfill_missing_severities(db: Session) -> int:
+    """Populate estimated severity for pre-existing reports upgraded via column migration."""
+    rows = list(
+        db.scalars(
+            select(DamageReport)
+            .options(selectinload(DamageReport.detections))
+            .where(
+                DamageReport.total_detections > 0,
+                or_(
+                    DamageReport.estimated_severity_level == "None",
+                    DamageReport.estimated_severity_score == 0.0,
+                ),
+            )
+        ).all()
+    )
+    if not rows:
+        return 0
+    for rep in rows:
+        det_outs = [
+            DetectionOut(
+                class_id=d.class_id,
+                class_name=d.class_name,
+                confidence=d.confidence,
+                bbox=json.loads(d.bbox_json),
+                mask_polygon=json.loads(d.mask_polygon_json),
+                mask_area_px=d.mask_area_px,
+                mask_coverage_pct=d.mask_coverage_pct,
+            )
+            for d in rep.detections
+        ]
+        est = estimate_visual_severity(
+            damage_type=rep.damage_type,
+            detections=det_outs,
+            confidence=rep.confidence,
+            total_detections=rep.total_detections,
+        )
+        rep.estimated_severity_score = est.score
+        rep.estimated_severity_level = est.level
+    db.commit()
+    return len(rows)
+
+
+def get_road_health_map_data(
+    db: Session,
+    damage_type: str = "all",
+    status: str = "all",
+    severity: str = "all",
+    date_from: datetime | None = None,
+    date_to: datetime | None = None,
+    cluster_radius_m: float = 50.0,
+) -> RoadHealthMapResponse:
+    """Build clustered road-health density regions and filtered geotagged report markers."""
+    backfill_missing_severities(db)
+    reports = query_reports(
+        db=db,
+        damage_type=damage_type,
+        status=status,
+        severity=severity,
+        date_from=date_from,
+        date_to=date_to,
+        limit=500,
+    )
+    geotagged = [r for r in reports if r.latitude is not None and r.longitude is not None]
+    clusters_raw = cluster_geotagged_reports(geotagged, cluster_radius_m=cluster_radius_m)
+
+    return RoadHealthMapResponse(
+        total_reports=len(reports),
+        geotagged_reports=len(geotagged),
+        awaiting_location_count=len(reports) - len(geotagged),
+        clusters=[RoadHealthClusterOut(**c) for c in clusters_raw],
+        reports=[serialize_report(r) for r in geotagged],
     )

@@ -33,9 +33,11 @@ from backend.inference import InferenceResult, RoadDamageSegmenter
 from backend.repository import (
     create_report_record,
     delete_report_record,
+    find_by_client_report_id,
     get_analytics_summary,
     get_damage_distribution,
     get_report_by_id,
+    get_road_health_map_data,
     query_reports,
     register_or_update_live_report,
     serialize_report,
@@ -51,7 +53,9 @@ from backend.schemas import (
     ReportListResponse,
     ReportOut,
     ReportUpdateRequest,
+    RoadHealthMapResponse,
 )
+from backend.severity import estimate_visual_severity
 
 segmenter = RoadDamageSegmenter(model_path=MODEL_PATH)
 
@@ -127,6 +131,7 @@ def _run_segmentation(
     imgsz: int,
     render_annotated: bool,
     encode_original: bool,
+    apply_privacy_blur: bool = False,
 ) -> InferenceResult:
     """Execute model inference and translate errors into clean HTTP exceptions."""
     try:
@@ -137,6 +142,7 @@ def _run_segmentation(
             imgsz=imgsz,
             render_annotated=render_annotated,
             encode_original=encode_original,
+            apply_privacy_blur=apply_privacy_blur,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -159,6 +165,18 @@ def _persist_report_media(result: InferenceResult) -> tuple[str, str]:
 
 def _to_predict_response(result: InferenceResult) -> PredictResponse:
     """Convert InferenceResult to PredictResponse."""
+    primary_type = (
+        max(result.detections, key=lambda d: d.confidence).class_name.lower()
+        if result.detections
+        else "none"
+    )
+    top_conf = max((d.confidence for d in result.detections), default=0.0)
+    sev = estimate_visual_severity(
+        damage_type=primary_type,
+        detections=result.detections,
+        confidence=top_conf,
+        total_detections=result.total_detections,
+    )
     return PredictResponse(
         image_width=result.image_width,
         image_height=result.image_height,
@@ -167,6 +185,13 @@ def _to_predict_response(result: InferenceResult) -> PredictResponse:
         total_detections=result.total_detections,
         pothole_count=result.pothole_count,
         crack_count=result.crack_count,
+        estimated_severity_score=sev.score,
+        estimated_severity_level=sev.level,
+        severity_is_estimated=True,
+        privacy_applied=result.privacy_applied,
+        faces_blurred=result.faces_blurred,
+        plates_blurred=result.plates_blurred,
+        privacy_note=result.privacy_note,
         detections=result.detections,
         annotated_image_base64=result.annotated_image_base64,
     )
@@ -179,6 +204,28 @@ async def serve_frontend() -> FileResponse:
     if not index_path.exists():
         raise HTTPException(status_code=404, detail="Frontend index.html not found.")
     return FileResponse(index_path)
+
+
+@app.get("/manifest.json", include_in_schema=False)
+async def serve_manifest() -> FileResponse:
+    """Serve the PWA web app manifest."""
+    manifest_path = FRONTEND_DIR / "manifest.json"
+    if not manifest_path.exists():
+        raise HTTPException(status_code=404, detail="manifest.json not found.")
+    return FileResponse(manifest_path, media_type="application/manifest+json")
+
+
+@app.get("/sw.js", include_in_schema=False)
+async def serve_service_worker() -> FileResponse:
+    """Serve the root-scoped PWA service worker."""
+    sw_path = FRONTEND_DIR / "sw.js"
+    if not sw_path.exists():
+        raise HTTPException(status_code=404, detail="sw.js not found.")
+    return FileResponse(
+        sw_path,
+        media_type="application/javascript",
+        headers={"Service-Worker-Allowed": "/"},
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -229,6 +276,7 @@ async def predict_road_damage(
     conf: float = Query(DEFAULT_CONF_THRESHOLD, ge=0.05, le=0.95),
     iou: float = Query(DEFAULT_IOU_THRESHOLD, ge=0.1, le=0.95),
     imgsz: int = Query(DEFAULT_PREDICT_IMGSZ, ge=320, le=1280),
+    privacy_blur: bool = Query(True, description="Blur detected faces and number plates locally"),
 ) -> PredictResponse:
     """Run full YOLOv8 segmentation and return masks, counts, and annotated base64 image."""
     raw_bytes = await _read_validated_upload(file)
@@ -239,6 +287,7 @@ async def predict_road_damage(
         imgsz=imgsz,
         render_annotated=True,
         encode_original=False,
+        apply_privacy_blur=privacy_blur,
     )
     return _to_predict_response(result)
 
@@ -288,6 +337,7 @@ async def live_register_damage(
     iou: float = Form(default=DEFAULT_IOU_THRESHOLD, ge=0.1, le=0.95),
     duplicate_radius_m: float = Form(default=DEFAULT_DUPLICATE_RADIUS_M, ge=1.0, le=500.0),
     duplicate_window_s: float = Form(default=DEFAULT_DUPLICATE_WINDOW_S, ge=5.0, le=3600.0),
+    privacy_blur: bool = Form(default=True),
     db: Session = Depends(get_db),
 ) -> LiveRegisterResponse:
     """
@@ -302,6 +352,7 @@ async def live_register_damage(
         imgsz=DEFAULT_PREDICT_IMGSZ,
         render_annotated=True,
         encode_original=True,
+        apply_privacy_blur=privacy_blur,
     )
 
     if result.total_detections == 0:
@@ -355,10 +406,18 @@ async def create_manual_report(
     notes: str | None = Form(default=None, max_length=500),
     conf: float = Form(default=DEFAULT_CONF_THRESHOLD, ge=0.05, le=0.95),
     iou: float = Form(default=DEFAULT_IOU_THRESHOLD, ge=0.1, le=0.95),
+    privacy_blur: bool = Form(default=True),
+    client_report_id: str | None = Form(default=None, max_length=128),
+    source: Literal["manual_upload", "offline_sync"] = Form(default="manual_upload"),
+    preferred_damage_type: str | None = Form(default=None, max_length=32),
     db: Session = Depends(get_db),
 ) -> ReportOut:
-    """Create a road damage report from manual image upload using the shared DB workflow."""
+    """Create a road damage report from manual upload or idempotent offline sync."""
     clean_source = _validate_coordinates(latitude, longitude, location_source)
+    existing = find_by_client_report_id(db, client_report_id)
+    if existing is not None:
+        return serialize_report(existing)
+
     raw_bytes = await _read_validated_upload(file)
     result = _run_segmentation(
         raw_bytes=raw_bytes,
@@ -367,6 +426,7 @@ async def create_manual_report(
         imgsz=DEFAULT_PREDICT_IMGSZ,
         render_annotated=True,
         encode_original=True,
+        apply_privacy_blur=privacy_blur,
     )
 
     orig_name, ann_name = _persist_report_media(result)
@@ -379,8 +439,10 @@ async def create_manual_report(
         longitude=longitude,
         gps_accuracy_m=gps_accuracy_m,
         location_source=clean_source,
-        source="manual_upload",
+        source=source,
         notes=notes,
+        preferred_damage_type=preferred_damage_type,
+        client_report_id=client_report_id,
     )
     return serialize_report(report)
 
@@ -389,6 +451,7 @@ async def create_manual_report(
 def list_reports(
     damage_type: Literal["all", "pothole", "crack", "any_damage", "no_damage"] = Query("all"),
     status: str = Query("all"),
+    severity: str = Query("all"),
     source: str = Query("all"),
     location_status: str = Query("all"),
     q: str | None = Query(default=None),
@@ -404,6 +467,7 @@ def list_reports(
         db=db,
         damage_type=damage_type,
         status=status,
+        severity=severity,
         source=source,
         location_status=location_status,
         search=q,
@@ -477,3 +541,29 @@ def analytics_summary(db: Session = Depends(get_db)) -> AnalyticsSummaryResponse
 def analytics_damage_distribution(db: Session = Depends(get_db)) -> DamageDistributionResponse:
     """Return distribution counts by damage class, review status, source, and date."""
     return get_damage_distribution(db)
+
+
+@app.get(
+    "/api/map/road-health",
+    response_model=RoadHealthMapResponse,
+    tags=["Map"],
+)
+def road_health_map(
+    damage_type: Literal["all", "pothole", "crack", "any_damage", "no_damage"] = Query("all"),
+    status: str = Query("all"),
+    severity: str = Query("all"),
+    date_from: datetime | None = Query(default=None),
+    date_to: datetime | None = Query(default=None),
+    cluster_radius_m: float = Query(50.0, ge=10.0, le=500.0),
+    db: Session = Depends(get_db),
+) -> RoadHealthMapResponse:
+    """Return road-health density clusters and geotagged markers using stored reports only."""
+    return get_road_health_map_data(
+        db=db,
+        damage_type=damage_type,
+        status=status,
+        severity=severity,
+        date_from=date_from,
+        date_to=date_to,
+        cluster_radius_m=cluster_radius_m,
+    )

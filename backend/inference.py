@@ -23,6 +23,7 @@ from backend.config import (
     DEFAULT_PREDICT_IMGSZ,
     MODEL_PATH,
 )
+from backend.privacy import privacy_protector
 from backend.schemas import DetectionOut
 
 
@@ -38,6 +39,10 @@ class InferenceResult:
     pothole_count: int
     crack_count: int
     detections: list[DetectionOut]
+    privacy_applied: bool = False
+    faces_blurred: int = 0
+    plates_blurred: int = 0
+    privacy_note: str | None = None
     original_jpeg_bytes: bytes | None = None
     annotated_jpeg_bytes: bytes | None = None
     annotated_image_base64: str | None = None
@@ -101,14 +106,36 @@ class RoadDamageSegmenter:
         imgsz: int = DEFAULT_PREDICT_IMGSZ,
         render_annotated: bool = True,
         encode_original: bool = True,
+        apply_privacy_blur: bool = False,
     ) -> InferenceResult:
         """Run YOLOv8 segmentation on an image and return detections and optional overlays."""
         if not self.is_loaded or self.model is None:
             raise RuntimeError("Segmentation model is not loaded.")
 
-        bgr_image, original_jpeg = self.decode_image(raw_bytes, encode_original=encode_original)
+        bgr_image, original_jpeg = self.decode_image(
+            raw_bytes, encode_original=(encode_original and not apply_privacy_blur)
+        )
         height, width = bgr_image.shape[:2]
         total_pixels = float(max(width * height, 1))
+
+        privacy_applied = False
+        faces_blurred = 0
+        plates_blurred = 0
+        privacy_note: str | None = "Privacy blurring disabled for this request."
+        if apply_privacy_blur:
+            privacy_res = privacy_protector.anonymize(bgr_image)
+            bgr_image = privacy_res.image_bgr
+            privacy_applied = privacy_res.privacy_applied
+            faces_blurred = privacy_res.faces_blurred
+            plates_blurred = privacy_res.plates_blurred
+            privacy_note = privacy_res.note
+            if encode_original:
+                ok_orig, enc_orig = cv2.imencode(
+                    ".jpg", bgr_image, [int(cv2.IMWRITE_JPEG_QUALITY), 92]
+                )
+                if not ok_orig:
+                    raise RuntimeError("Failed to encode anonymized original image.")
+                original_jpeg = enc_orig.tobytes()
 
         start_time = time.perf_counter()
         results = self.model.predict(
@@ -147,6 +174,10 @@ class RoadDamageSegmenter:
             pothole_count=pothole_count,
             crack_count=crack_count,
             detections=detections,
+            privacy_applied=privacy_applied,
+            faces_blurred=faces_blurred,
+            plates_blurred=plates_blurred,
+            privacy_note=privacy_note,
             original_jpeg_bytes=original_jpeg,
             annotated_jpeg_bytes=annotated_bytes,
             annotated_image_base64=annotated_b64,

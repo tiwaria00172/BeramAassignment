@@ -8,8 +8,29 @@ import {
   fetchDamageDistribution,
   fetchReport,
   fetchReports,
+  fetchRoadHealthMap,
   updateReport,
 } from "./api.js";
+
+const HEALTH_HEX = {
+  green: "#22c55e",
+  yellow: "#eab308",
+  orange: "#f97316",
+  red: "#ef4444",
+};
+
+function severityToHex(level) {
+  switch ((level || "").toLowerCase()) {
+    case "critical":
+      return HEALTH_HEX.red;
+    case "high":
+      return HEALTH_HEX.orange;
+    case "moderate":
+      return HEALTH_HEX.yellow;
+    default:
+      return HEALTH_HEX.green;
+  }
+}
 
 const STATUS_OPTIONS = ["Pending Review", "Verified", "Resolved", "Rejected"];
 
@@ -123,10 +144,13 @@ export class DashboardController {
 
     document.getElementById("modalMeta").innerHTML = `
       <div><strong>Damage Type:</strong> ${escapeHtml(report.damage_type)} (${(report.confidence * 100).toFixed(1)}%)</div>
+      <div><strong>Estimated Severity:</strong> ${escapeHtml(report.estimated_severity_level)} (${report.estimated_severity_score}/100, heuristic)</div>
       <div><strong>Source:</strong> ${escapeHtml(report.source)} · <strong>Observations:</strong> ${report.observation_count}</div>
       <div><strong>First Seen:</strong> ${escapeHtml(formatTime(report.created_at))}</div>
       <div><strong>Last Observed:</strong> ${escapeHtml(formatTime(report.last_observed_at))}</div>
       <div><strong>Location Status:</strong> ${escapeHtml(report.location_status)}</div>
+      <div><strong>Privacy Protection:</strong> ${report.privacy_applied ? `Blurred (faces: ${report.faces_blurred}, plates: ${report.plates_blurred})` : "Disabled"}</div>
+      ${report.privacy_note ? `<div class="muted-note">${escapeHtml(report.privacy_note)}</div>` : ""}
     `;
 
     document.getElementById("modalStatusSelect").value = report.status;
@@ -300,74 +324,107 @@ export class DashboardController {
     });
     tiles.on("tileerror", () => fallbackEl.classList.remove("hidden"));
     tiles.addTo(this.map);
+    this.clustersLayer = window.L.layerGroup().addTo(this.map);
     this.markersLayer = window.L.layerGroup().addTo(this.map);
   }
 
   async refreshMap() {
     this.initMap();
     const damageType = document.getElementById("mapTypeFilter")?.value || "all";
+    const severity = document.getElementById("mapSeverityFilter")?.value || "all";
     const status = document.getElementById("mapStatusFilter")?.value || "all";
     const dateFromRaw = document.getElementById("mapDateFrom")?.value;
     const dateToRaw = document.getElementById("mapDateTo")?.value;
+    const showClusters = document.getElementById("mapToggleClusters")?.checked ?? true;
+    const showMarkers = document.getElementById("mapToggleMarkers")?.checked ?? true;
 
-    const params = { damage_type: damageType, status, limit: 500 };
+    const params = { damage_type: damageType, severity, status };
     if (dateFromRaw) params.date_from = `${dateFromRaw}T00:00:00Z`;
     if (dateToRaw) params.date_to = `${dateToRaw}T23:59:59Z`;
 
-    const data = await fetchReports(params);
-    const geotagged = data.reports.filter(
-      (r) => typeof r.latitude === "number" && typeof r.longitude === "number"
-    );
-    const awaitingCount = data.reports.length - geotagged.length;
+    const data = await fetchRoadHealthMap(params);
+    const geotagged = data.reports || [];
+    const clusters = data.clusters || [];
 
     document.getElementById("mapStatsLabel").textContent =
-      `Showing ${geotagged.length} geotagged report(s) · ${awaitingCount} awaiting location`;
+      `Showing ${geotagged.length} geotagged report(s) in ${clusters.length} zone(s) · ${data.awaiting_location_count} awaiting location`;
 
-    if (!this.map || !this.markersLayer) return;
+    if (!this.map || !this.markersLayer || !this.clustersLayer) return;
+    this.map.invalidateSize();
+    this.clustersLayer.clearLayers();
     this.markersLayer.clearLayers();
     if (!geotagged.length) return;
 
     const bounds = [];
-    geotagged.forEach((report) => {
-      const isPothole = report.damage_type === "pothole" || report.pothole_count > 0;
-      const isCrack = report.damage_type === "crack";
-      const fillColor = isPothole ? "#ef4444" : isCrack ? "#f59e0b" : "#64748b";
 
-      const marker = window.L.circleMarker([report.latitude, report.longitude], {
-        radius: isPothole ? 10 : 8,
-        color: "#ffffff",
-        weight: 2,
-        fillColor,
-        fillOpacity: 0.92,
+    if (showClusters) {
+      clusters.forEach((cluster) => {
+        const hex = HEALTH_HEX[cluster.health_color] || HEALTH_HEX.green;
+        const zone = window.L.circle([cluster.latitude, cluster.longitude], {
+          radius: cluster.radius_m || 50,
+          color: hex,
+          weight: 2,
+          fillColor: hex,
+          fillOpacity: 0.25,
+        });
+        zone.bindPopup(`
+          <div style="min-width:190px">
+            <strong>Road Health Zone #${cluster.cluster_id} (${escapeHtml(cluster.density_level)} Density)</strong><br/>
+            <span style="font-size:12px">Reports: <b>${cluster.report_count}</b> · Observations: <b>${cluster.total_observations}</b></span><br/>
+            <span style="font-size:12px">Potholes: <b>${cluster.pothole_count}</b> · Cracks: <b>${cluster.crack_count}</b></span><br/>
+            <span style="font-size:12px">Avg Est. Severity: <b>${cluster.avg_severity_score}/100</b> (Max: ${escapeHtml(cluster.max_severity_level)})</span><br/>
+            <span style="font-size:11px;color:#475569">${cluster.latitude.toFixed(5)}, ${cluster.longitude.toFixed(5)}</span>
+          </div>
+        `);
+        zone.addTo(this.clustersLayer);
+        bounds.push([cluster.latitude, cluster.longitude]);
       });
+    }
 
-      const popupEl = document.createElement("div");
-      popupEl.style.minWidth = "205px";
-      popupEl.innerHTML = `
-        <strong>#${report.id} · ${escapeHtml(report.damage_type.toUpperCase())}</strong><br/>
-        <span style="font-size:12px">Conf: <b>${(report.confidence * 100).toFixed(1)}%</b> · Obs: <b>${report.observation_count}</b></span><br/>
-        <span style="font-size:12px">Status: <b>${escapeHtml(report.status)}</b></span><br/>
-        <span style="font-size:11px;color:#475569">${report.latitude.toFixed(5)}, ${report.longitude.toFixed(5)}</span><br/>
-        <span style="font-size:11px;color:#475569">${escapeHtml(formatTime(report.created_at))}</span>
-        <img src="${escapeHtml(report.annotated_image_url)}" alt="Report ${report.id}" style="width:100%;max-width:210px;border-radius:6px;margin-top:6px;display:block;" />
-      `;
-      const inspectBtn = document.createElement("button");
-      inspectBtn.type = "button";
-      inspectBtn.textContent = "Inspect / Update Status";
-      inspectBtn.style.cssText =
-        "margin-top:6px;width:100%;padding:5px 8px;border:none;border-radius:6px;background:#2563eb;color:#fff;font-weight:600;cursor:pointer;";
-      inspectBtn.addEventListener("click", () => this.openReportModal(report.id));
-      popupEl.appendChild(inspectBtn);
+    if (showMarkers) {
+      geotagged.forEach((report) => {
+        const fillColor = severityToHex(report.estimated_severity_level);
+        const marker = window.L.circleMarker([report.latitude, report.longitude], {
+          radius: report.damage_type === "pothole" ? 9 : 7,
+          color: "#ffffff",
+          weight: 2,
+          fillColor,
+          fillOpacity: 0.94,
+        });
 
-      marker.bindPopup(popupEl);
-      marker.addTo(this.markersLayer);
-      bounds.push([report.latitude, report.longitude]);
-    });
+        const popupEl = document.createElement("div");
+        popupEl.style.minWidth = "210px";
+        popupEl.innerHTML = `
+          <strong>Report #${report.id} · ${escapeHtml(report.damage_type.toUpperCase())}</strong><br/>
+          <span style="font-size:12px">Est. Severity: <b>${escapeHtml(report.estimated_severity_level)} (${report.estimated_severity_score}/100)</b></span><br/>
+          <span style="font-size:12px">Conf: <b>${(report.confidence * 100).toFixed(1)}%</b> · Obs: <b>${report.observation_count}</b></span><br/>
+          <span style="font-size:12px">Status: <b>${escapeHtml(report.status)}</b></span><br/>
+          <span style="font-size:11px;color:#475569">${report.latitude.toFixed(5)}, ${report.longitude.toFixed(5)}</span><br/>
+          <span style="font-size:11px;color:#475569">${escapeHtml(formatTime(report.created_at))}</span>
+          <img src="${escapeHtml(report.annotated_image_url)}" alt="Report ${report.id}" style="width:100%;max-width:210px;border-radius:6px;margin-top:6px;display:block;" />
+        `;
+        const inspectBtn = document.createElement("button");
+        inspectBtn.type = "button";
+        inspectBtn.textContent = "Inspect / Update Status";
+        inspectBtn.style.cssText =
+          "margin-top:6px;width:100%;padding:6px 8px;border:none;border-radius:6px;background:#2563eb;color:#fff;font-weight:600;cursor:pointer;";
+        inspectBtn.addEventListener("click", () => this.openReportModal(report.id));
+        popupEl.appendChild(inspectBtn);
+
+        marker.bindPopup(popupEl);
+        marker.addTo(this.markersLayer);
+        bounds.push([report.latitude, report.longitude]);
+      });
+    }
 
     if (bounds.length === 1) {
       this.map.setView(bounds[0], 15);
     } else if (bounds.length > 1) {
-      this.map.fitBounds(bounds, { padding: [30, 30] });
+      this.map.fitBounds(bounds, { padding: [32, 32] });
+      setTimeout(() => {
+        this.map?.invalidateSize();
+        this.map?.fitBounds(bounds, { padding: [32, 32] });
+      }, 150);
     }
   }
 

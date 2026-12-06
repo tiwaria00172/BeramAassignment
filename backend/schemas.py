@@ -35,6 +35,13 @@ class PredictResponse(BaseModel):
     total_detections: int
     pothole_count: int
     crack_count: int
+    estimated_severity_score: float = 0.0
+    estimated_severity_level: str = "None"
+    severity_is_estimated: bool = True
+    privacy_applied: bool = False
+    faces_blurred: int = 0
+    plates_blurred: int = 0
+    privacy_note: str | None = None
     detections: list[DetectionOut]
     annotated_image_base64: str | None = None
 
@@ -90,7 +97,44 @@ class ReportOut(BaseModel):
     total_detections: int
     pothole_count: int
     crack_count: int
+    estimated_severity_score: float = 0.0
+    estimated_severity_level: str = "None"
+    severity_is_estimated: bool = True
+    privacy_applied: bool = False
+    faces_blurred: int = 0
+    plates_blurred: int = 0
+    privacy_note: str | None = None
+    client_report_id: str | None = None
     detections: list[DetectionOut]
+
+
+class RoadHealthClusterOut(BaseModel):
+    """Spatial road-health density region derived from real geotagged reports."""
+
+    cluster_id: int
+    latitude: float
+    longitude: float
+    radius_m: float
+    report_count: int
+    total_observations: int
+    pothole_count: int
+    crack_count: int
+    avg_severity_score: float
+    max_severity_level: str
+    density_level: str
+    health_color: Literal["green", "yellow", "orange", "red"]
+    report_ids: list[int]
+    latest_report_at: datetime
+
+
+class RoadHealthMapResponse(BaseModel):
+    """Response returned by GET /api/map/road-health."""
+
+    total_reports: int
+    geotagged_reports: int
+    awaiting_location_count: int
+    clusters: list[RoadHealthClusterOut]
+    reports: list[ReportOut]
 
 
 class LiveRegisterResponse(BaseModel):

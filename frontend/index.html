@@ -3,6 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#080f1e" />
+  <link rel="manifest" href="/manifest.json" />
   <title>BeRAM · Real-Time Road Damage Detection &amp; Reporting</title>
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="" />
   <link rel="stylesheet" href="/css/styles.css" />
@@ -21,6 +23,8 @@
       <div class="header-status">
         <span id="headerHealthBadge" class="status-pill">Checking model...</span>
         <span id="headerGpsBadge" class="status-pill">GPS: Idle</span>
+        <span id="headerNetworkBadge" class="status-pill status-ok">Online</span>
+        <span id="headerPendingBadge" class="status-pill">Pending Sync: 0</span>
         <button type="button" id="quickStartLiveBtn" class="btn btn-small btn-accent">Live Scan</button>
       </div>
     </div>
@@ -201,13 +205,38 @@
           <p id="manualGpsStatus" class="muted-note">Location optional (marked Awaiting Location if empty).</p>
 
           <div class="field-group">
+            <label for="manualDamageHint">Damage Type (used for offline queue)</label>
+            <select id="manualDamageHint">
+              <option value="unspecified">Auto-detect on sync</option>
+              <option value="pothole">Pothole</option>
+              <option value="crack">Crack</option>
+            </select>
+          </div>
+
+          <div class="field-group">
             <label for="manualNotesInput">Field Notes</label>
             <textarea id="manualNotesInput" rows="2" maxlength="500" placeholder="Lane, landmark, severity notes..."></textarea>
           </div>
 
           <div class="submit-footer">
             <span id="manualFeedback" class="muted-note"></span>
-            <button type="button" id="manualSubmitBtn" class="btn btn-accent" disabled>Submit Report</button>
+            <div class="button-row" style="margin-top:0">
+              <button type="button" id="manualSaveOfflineBtn" class="btn btn-outline" disabled>Save Offline</button>
+              <button type="button" id="manualSubmitBtn" class="btn btn-accent" disabled>Submit Report</button>
+            </div>
+          </div>
+
+          <div class="subpanel">
+            <div class="card-header" style="margin-bottom:0.4rem">
+              <h3>Offline Sync Queue (IndexedDB)</h3>
+              <div class="button-row" style="margin-top:0">
+                <button type="button" id="syncQueueNowBtn" class="btn btn-small btn-primary">Sync Now</button>
+                <button type="button" id="clearSyncedBtn" class="btn btn-small btn-secondary">Clear Synced</button>
+              </div>
+            </div>
+            <div id="offlineQueueList" class="toast-feed">
+              <div class="muted-note">No offline reports queued.</div>
+            </div>
           </div>
         </article>
       </div>
@@ -278,21 +307,28 @@
       </article>
     </section>
 
-    <!-- 4. INTERACTIVE MAP -->
+    <!-- 4. INTERACTIVE ROAD HEALTH MAP -->
     <section id="section-map" class="app-section">
       <div class="section-top">
-        <h2>Interactive Road Damage Map</h2>
+        <h2>Road Health Map</h2>
         <span id="mapStatsLabel" class="status-pill">0 geotagged reports</span>
       </div>
 
       <article class="card">
         <div class="filter-toolbar">
-          <select id="mapTypeFilter">
-            <option value="all">All Damage Types</option>
-            <option value="pothole">Pothole Only</option>
-            <option value="crack">Crack Only</option>
+          <select id="mapTypeFilter" aria-label="Damage type filter">
+            <option value="all">All Damage</option>
+            <option value="pothole">Potholes Only</option>
+            <option value="crack">Cracks Only</option>
           </select>
-          <select id="mapStatusFilter">
+          <select id="mapSeverityFilter" aria-label="Severity filter">
+            <option value="all">All Severities (Est.)</option>
+            <option value="Low">Low</option>
+            <option value="Moderate">Moderate</option>
+            <option value="High">High</option>
+            <option value="Critical">Critical</option>
+          </select>
+          <select id="mapStatusFilter" aria-label="Status filter">
             <option value="all">All Statuses</option>
             <option value="Pending Review">Pending Review</option>
             <option value="Verified">Verified</option>
@@ -304,10 +340,21 @@
           <button type="button" id="mapApplyBtn" class="btn btn-small btn-primary">Apply Filters</button>
         </div>
 
-        <div class="map-legend">
-          <span><i class="dot dot-pothole"></i> Pothole</span>
-          <span><i class="dot dot-crack"></i> Crack</span>
+        <div class="map-controls-row">
+          <div class="map-legend">
+            <span><i class="dot dot-health-green"></i> Low Density</span>
+            <span><i class="dot dot-health-yellow"></i> Moderate Density</span>
+            <span><i class="dot dot-health-orange"></i> High Density</span>
+            <span><i class="dot dot-health-red"></i> Very High Density</span>
+          </div>
+          <div class="map-layer-toggles">
+            <label class="switch-row"><input id="mapToggleClusters" type="checkbox" checked /><span>Health Zones</span></label>
+            <label class="switch-row"><input id="mapToggleMarkers" type="checkbox" checked /><span>Reports</span></label>
+          </div>
         </div>
+        <p class="muted-note" style="margin-top:0">
+          Severity is estimated from damage class, segmentation mask coverage, count, and confidence (not physical depth ground truth).
+        </p>
 
         <div id="damageMap" class="damage-map"></div>
         <div id="mapFallback" class="map-fallback hidden">
@@ -352,6 +399,10 @@
             <label class="switch-row">
               <input id="setAutoRegInput" type="checkbox" />
               <span>Enable Automatic Registration by Default</span>
+            </label>
+            <label class="switch-row">
+              <input id="setPrivacyBlurInput" type="checkbox" checked />
+              <span>Automatic Face &amp; Plate Privacy Blurring (Local)</span>
             </label>
             <div class="field-group">
               <label for="setImgSizeInput">Live Inference Resolution (px)</label>

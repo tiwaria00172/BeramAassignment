@@ -316,3 +316,188 @@ def test_segmentation_mask_extraction_and_overlay():
     rendered = seg._render_segmentation_overlay(canvas, detections)
     assert rendered.shape == (480, 640, 3)
     assert not np.array_equal(rendered, canvas)
+
+
+def test_road_health_map_clustering_and_filters(client, monkeypatch: pytest.MonkeyPatch):
+    """Verify Road Health Map density clustering, severity estimation, filters, and missing GPS."""
+    test_client, _ = client
+    img_bytes = _make_road_test_image()
+
+    def _pothole_predict(*_args, **_kwargs) -> InferenceResult:
+        det = DetectionOut(
+            class_id=0,
+            class_name="pothole",
+            confidence=0.92,
+            bbox=[100.0, 100.0, 300.0, 300.0],
+            mask_polygon=[[100.0, 100.0], [300.0, 100.0], [300.0, 300.0], [100.0, 300.0]],
+            mask_area_px=40000.0,
+            mask_coverage_pct=13.0,
+        )
+        return InferenceResult(
+            image_width=640,
+            image_height=480,
+            confidence_threshold=0.25,
+            inference_time_ms=110.0,
+            total_detections=1,
+            pothole_count=1,
+            crack_count=0,
+            detections=[det],
+            privacy_applied=True,
+            original_jpeg_bytes=img_bytes,
+            annotated_jpeg_bytes=img_bytes,
+            annotated_image_base64="data:image/jpeg;base64,AA==",
+        )
+
+    monkeypatch.setattr(app_main.segmenter, "predict", _pothole_predict)
+
+    # Create 3 nearby geotagged pothole reports + 1 report without GPS
+    for i in range(3):
+        r = test_client.post(
+            "/api/reports",
+            files={"file": (f"p{i}.jpg", img_bytes, "image/jpeg")},
+            data={"latitude": f"12.9716{i}", "longitude": "77.59460", "location_source": "gps"},
+        )
+        assert r.status_code == 201
+        assert r.json()["severity_is_estimated"] is True
+        assert r.json()["estimated_severity_level"] in {"High", "Critical"}
+
+    r_no_gps = test_client.post(
+        "/api/reports",
+        files={"file": ("nogps.jpg", img_bytes, "image/jpeg")},
+        data={"notes": "No GPS"},
+    )
+    assert r_no_gps.status_code == 201
+
+    map_res = test_client.get("/api/map/road-health?damage_type=pothole")
+    assert map_res.status_code == 200
+    payload = map_res.json()
+    assert payload["total_reports"] == 4
+    assert payload["geotagged_reports"] == 3
+    assert payload["awaiting_location_count"] == 1
+    assert len(payload["clusters"]) == 1
+    assert payload["clusters"][0]["health_color"] in {"orange", "red"}
+    assert payload["clusters"][0]["report_count"] == 3
+
+    crack_map = test_client.get("/api/map/road-health?damage_type=crack").json()
+    assert crack_map["geotagged_reports"] == 0
+    assert crack_map["clusters"] == []
+
+
+def test_privacy_blur_plates_faces_and_storage(client):
+    """Verify local plate/face anonymization preserves dimensions and blurs stored media."""
+    import cv2
+    from backend.privacy import privacy_protector
+
+    test_client, uploads_dir = client
+
+    # Create vehicle rear image with clear registration plate
+    img = np.full((480, 640, 3), 70, dtype=np.uint8)
+    cv2.rectangle(img, (210, 260), (410, 315), (242, 242, 242), -1)
+    cv2.rectangle(img, (210, 260), (410, 315), (25, 25, 25), 2)
+    cv2.putText(img, "KA01AB1234", (222, 298), cv2.FONT_HERSHEY_SIMPLEX, 0.85, (15, 15, 15), 3)
+
+    ok, enc = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+    assert ok
+    plate_bytes = enc.tobytes()
+
+    res = test_client.post(
+        "/api/reports",
+        files={"file": ("plate_road.jpg", plate_bytes, "image/jpeg")},
+        data={"privacy_blur": "true", "conf": "0.25"},
+    )
+    assert res.status_code == 201
+    created = res.json()
+    assert created["privacy_applied"] is True
+    assert created["plates_blurred"] >= 1
+    assert created["image_width"] == 640
+    assert created["image_height"] == 480
+
+    # Verify stored original and segmented images on disk have blurred plate pixels
+    orig_path = uploads_dir / created["original_image_url"].split("/media/")[-1]
+    seg_path = uploads_dir / created["annotated_image_url"].split("/media/")[-1]
+    saved_orig = cv2.imread(str(orig_path))
+    saved_seg = cv2.imread(str(seg_path))
+    assert saved_orig.shape == (480, 640, 3)
+    assert saved_seg.shape == (480, 640, 3)
+    assert not np.array_equal(saved_orig[265:310, 220:400], img[265:310, 220:400])
+
+    # Empty/no-face/no-plate image should not crash
+    clean_road = np.full((320, 320, 3), 90, dtype=np.uint8)
+    clean_res = privacy_protector.anonymize(clean_road)
+    assert clean_res.image_bgr.shape == (320, 320, 3)
+
+
+def test_offline_sync_idempotency_and_pwa_assets(client):
+    """Verify PWA endpoints and idempotent offline sync deduplication via client_report_id."""
+    test_client, uploads_dir = client
+    img_bytes = _make_road_test_image()
+
+    assert test_client.get("/manifest.json").status_code == 200
+    sw_res = test_client.get("/sw.js")
+    assert sw_res.status_code == 200
+    assert sw_res.headers.get("service-worker-allowed") == "/"
+
+    # First sync attempt
+    r1 = test_client.post(
+        "/api/reports",
+        files={"file": ("offline.jpg", img_bytes, "image/jpeg")},
+        data={
+            "client_report_id": "offline-test-uuid-001",
+            "source": "offline_sync",
+            "notes": "Captured offline",
+        },
+    )
+    assert r1.status_code == 201
+    d1 = r1.json()
+    assert d1["source"] == "offline_sync"
+    assert d1["location_status"] == "awaiting_location"
+    assert d1["client_report_id"] == "offline-test-uuid-001"
+
+    media_count_after_first = len(list(uploads_dir.iterdir()))
+
+    # Retry with exact same client_report_id -> must NOT duplicate report or files
+    r2 = test_client.post(
+        "/api/reports",
+        files={"file": ("offline.jpg", img_bytes, "image/jpeg")},
+        data={
+            "client_report_id": "offline-test-uuid-001",
+            "source": "offline_sync",
+            "notes": "Captured offline",
+        },
+    )
+    assert r2.status_code == 201
+    d2 = r2.json()
+    assert d2["id"] == d1["id"]
+    assert len(list(uploads_dir.iterdir())) == media_count_after_first
+
+
+def test_onnx_export_parity_and_pt_integrity():
+    """Verify separate ONNX model exists, passes checker, and preserves best_baseline.pt."""
+    import hashlib
+    import onnx
+    import onnxruntime as ort
+    from ultralytics import YOLO
+
+    pt_sha = hashlib.sha256(MODEL_PATH.read_bytes()).hexdigest()
+    assert pt_sha == "83ec49acd1088eed2fa7ca2795376d0c84c19ba599858f6192c3becaf26b9155"
+
+    onnx_path = MODEL_PATH.parent / "best_baseline.onnx"
+    assert onnx_path.exists(), "Expected exported ONNX model at models/best_baseline.onnx"
+    onnx.checker.check_model(onnx.load(str(onnx_path)))
+
+    sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+    assert len(sess.get_inputs()) == 1
+
+    pt_model = YOLO(str(MODEL_PATH))
+    ox_model = YOLO(str(onnx_path), task="segment")
+
+    img = np.full((640, 640, 3), 90, dtype=np.uint8)
+    import cv2
+    cv2.ellipse(img, (320, 300), (90, 60), 0, 0, 360, (30, 30, 32), -1)
+
+    pt_res = pt_model.predict(img, imgsz=640, conf=0.25, verbose=False)[0]
+    ox_res = ox_model.predict(img, imgsz=640, conf=0.25, verbose=False)[0]
+    pt_cls = pt_res.boxes.cls.tolist() if pt_res.boxes is not None else []
+    ox_cls = ox_res.boxes.cls.tolist() if ox_res.boxes is not None else []
+    assert pt_cls == ox_cls
+

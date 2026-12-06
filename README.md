@@ -187,6 +187,7 @@ docker run -p 10000:10000 beram-road-damage
 | `DELETE` | `/api/reports/{report_id}` | Delete report and stored media files |
 | `GET` | `/api/analytics/summary` | Dashboard KPI totals, status counts, and recent reports |
 | `GET` | `/api/analytics/damage-distribution` | Distributions by class, status, capture source, and date |
+| `GET` | `/api/map/road-health` | Road-health density clusters & geotagged markers (`damage_type`, `severity`, `status`, `date_from`, `date_to`) |
 
 ---
 
@@ -210,16 +211,22 @@ docker run -p 10000:10000 beram-road-damage
 BeRamAssignment/
 ├── backend/
 │   ├── __init__.py
+│   ├── assets/
+│   │   └── face_detection_yunet_2023mar.onnx
 │   ├── config.py
 │   ├── database.py
 │   ├── inference.py
 │   ├── main.py
 │   ├── models.py
+│   ├── privacy.py
 │   ├── repository.py
 │   ├── schemas.py
+│   ├── severity.py
 │   └── tracker.py
 ├── frontend/
 │   ├── index.html
+│   ├── manifest.json
+│   ├── sw.js
 │   ├── css/styles.css
 │   └── js/
 │       ├── api.js
@@ -227,10 +234,14 @@ BeRamAssignment/
 │       ├── camera.js
 │       ├── dashboard.js
 │       ├── geo.js
-│       └── live_tracker.js
+│       ├── live_tracker.js
+│       └── offline_db.js
 ├── models/
 │   ├── best_baseline.pt
+│   ├── best_baseline.onnx
 │   └── best.pt
+├── scripts/
+│   └── benchmark_onnx.py
 ├── training_outputs/
 │   ├── best.pt
 │   ├── confusion_matrix.png
@@ -255,11 +266,46 @@ BeRamAssignment/
 
 ## 18. Testing Instructions
 
-Run the automated backend & inference test suite:
+Run the automated backend & bonus-feature test suite (10 tests):
 
 ```bash
 pytest -v
 ```
+
+Run the optional ONNX export parity & CPU benchmark (`pip install onnx onnxruntime`):
+
+```bash
+python scripts/benchmark_onnx.py
+```
+
+---
+
+## Bonus Features Implemented
+
+### Fully implemented and tested
+1. **Road Health Map (`backend/severity.py`, `GET /api/map/road-health`, `frontend/js/dashboard.js`)**:
+   - Computes transparent **estimated visual severity** (`0–100` score and `Low` / `Moderate` / `High` / `Critical` level, explicitly marked `severity_is_estimated: true`) from damage class, segmentation mask coverage %, detection count, and confidence.
+   - Clusters real geotagged SQLite reports within `50 m` (zero fabricated locations) into colour-coded road-health density regions (**Green**: Low, **Yellow**: Moderate, **Orange**: High, **Red**: Very High) with filters for `Potholes`, `Cracks`, `All Damage`, `Estimated Severity`, `Report Status`, and `Date`, plus toggleable `Health Zones` and `Reports` layers and detailed popups.
+2. **Automatic Face & Number-Plate Privacy Blurring (`backend/privacy.py`, `backend/assets/face_detection_yunet_2023mar.onnx`)**:
+   - Performs 100% local anonymization (zero external APIs) before images are saved to `data/uploads/` or served at `/media/*`, preserving exact image dimensions and keeping YOLOv8 pothole/crack segmentation functional.
+   - Uses OpenCV `FaceDetectorYN` (YuNet ONNX) for faces and an OpenCV morphological + Sobel vertical-edge contour detector for vehicle registration plates.
+   - Configurable via `privacy_blur` API parameter and **Settings** toggle (ON by default); stores `privacy_applied`, `faces_blurred`, `plates_blurred`, and disclaimer note in SQLite. *Limitation: automated local detection reduces exposure risk but missed detections are possible for occluded, tiny, or extreme-angle faces/plates.*
+3. **Offline Reporting & Automatic Synchronization (`frontend/manifest.json`, `frontend/sw.js`, `frontend/js/offline_db.js`)**:
+   - Service Worker caches the frontend app shell for offline launch after initial load.
+   - Stores pending offline reports (image `Blob`, damage hint, GPS coordinates or `awaiting_location`, accuracy, timestamp, and UUID `client_report_id` idempotency key) in **IndexedDB**.
+   - Distinguishes `Pending Sync`, `Synced`, and `Failed` states in the UI with pending count badge, automatic synchronization on reconnect/startup (plus Background Sync tag fallback), manual **Sync Now / Retry**, and backend idempotency preventing duplicate reports on retry.
+4. **Mobile Dashboard Responsiveness**:
+   - Verified across Desktop (`1280×800`), Tablet (`768×1024`), and Mobile (`375×812`) viewports with zero page-level horizontal overflow, `>= 44px` mobile touch targets, responsive map height, and touch-friendly card layouts.
+
+### Partially implemented or experimental
+1. **ONNX Export & CPU Benchmark (`models/best_baseline.onnx`, `scripts/benchmark_onnx.py`)**:
+   - Exported a separate `models/best_baseline.onnx` (`45.15 MB`, opset 18, input `[1, 3, 640, 640]`) while keeping `models/best_baseline.pt` (`22.74 MB`, SHA-256 `83ec49ac...`) completely unmodified.
+   - Verified `onnx.checker` and `onnxruntime 1.31.0` CPU execution: matched PyTorch detections on the synthetic road sample (`pothole`, `0.885` confidence) and achieved **162.6 ms (6.15 FPS)** vs PyTorch **359.1 ms (2.78 FPS)** across 10 warmed runs on `Intel Core i5-12450H` (12 logical cores).
+   - Remains experimental for server/edge Python acceleration; not enabled in browser WASM (`onnxruntime-web`) because downloading `45.15 MB` weights + WASM runtime and decoding segmentation prototype tensors in mobile browsers is less practical than streaming ~25 KB JPEG frames to FastAPI.
+
+### Not implemented, with reason
+1. **TFLite Conversion & Native On-Phone Inference**:
+   - Not converted or tested because `tensorflow` / `onnx2tf` are not included in the project environment and adding TensorFlow would substantially bloat the Docker deployment image without a verified mobile native wrapper.
 
 ---
 

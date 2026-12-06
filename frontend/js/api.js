@@ -27,10 +27,10 @@ export async function fetchModelInfo() {
   return handleJson(await fetch("/api/model-info"));
 }
 
-export async function predictImage(imageBlob, { conf = 0.25, imgsz = 640 } = {}) {
+export async function predictImage(imageBlob, { conf = 0.25, imgsz = 640, privacyBlur = true } = {}) {
   const formData = new FormData();
   formData.append("file", imageBlob, "upload.jpg");
-  const url = `/api/predict?conf=${encodeURIComponent(conf)}&imgsz=${encodeURIComponent(imgsz)}`;
+  const url = `/api/predict?conf=${encodeURIComponent(conf)}&imgsz=${encodeURIComponent(imgsz)}&privacy_blur=${encodeURIComponent(privacyBlur)}`;
   return handleJson(await fetch(url, { method: "POST", body: formData }));
 }
 
@@ -53,6 +53,7 @@ export async function registerLiveDamage({
   duplicateRadiusM,
   duplicateWindowS,
   notes,
+  privacyBlur = true,
 }) {
   const formData = new FormData();
   formData.append("file", imageBlob, "live_damage.jpg");
@@ -70,6 +71,7 @@ export async function registerLiveDamage({
   formData.append("conf", String(conf));
   formData.append("duplicate_radius_m", String(duplicateRadiusM));
   formData.append("duplicate_window_s", String(duplicateWindowS));
+  formData.append("privacy_blur", String(privacyBlur));
 
   return handleJson(await fetch("/api/live/register", { method: "POST", body: formData }));
 }
@@ -82,6 +84,10 @@ export async function createManualReport({
   locationSource,
   notes,
   conf,
+  privacyBlur = true,
+  clientReportId = null,
+  source = "manual_upload",
+  preferredDamageType = null,
 }) {
   const formData = new FormData();
   formData.append("file", imageBlob, "manual_report.jpg");
@@ -95,6 +101,12 @@ export async function createManualReport({
   formData.append("location_source", locationSource || "none");
   if (notes) formData.append("notes", notes);
   formData.append("conf", String(conf));
+  formData.append("privacy_blur", String(privacyBlur));
+  if (clientReportId) formData.append("client_report_id", clientReportId);
+  formData.append("source", source);
+  if (preferredDamageType && preferredDamageType !== "unspecified") {
+    formData.append("preferred_damage_type", preferredDamageType);
+  }
 
   return handleJson(await fetch("/api/reports", { method: "POST", body: formData }));
 }
@@ -135,4 +147,14 @@ export async function fetchAnalyticsSummary() {
 
 export async function fetchDamageDistribution() {
   return handleJson(await fetch("/api/analytics/damage-distribution"));
+}
+
+export async function fetchRoadHealthMap(params = {}) {
+  const query = new URLSearchParams();
+  Object.entries(params).forEach(([k, v]) => {
+    if (v !== undefined && v !== null && v !== "") {
+      query.set(k, String(v));
+    }
+  });
+  return handleJson(await fetch(`/api/map/road-health?${query.toString()}`));
 }

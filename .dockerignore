@@ -1,0 +1,14 @@
+.git/
+.gitignore
+.pytest_cache/
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+data/
+tests/
+FINAL_SUMMARY.txt
+README.md
+predict.py
+pytest.ini

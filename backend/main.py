@@ -82,6 +82,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
 app.mount("/media", StaticFiles(directory=str(UPLOADS_DIR)), name="media")
 if (FRONTEND_DIR / "css").exists():
     app.mount("/css", StaticFiles(directory=str(FRONTEND_DIR / "css")), name="frontend-css")

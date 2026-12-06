@@ -1,14 +1,15 @@
 """Central configuration for the BeRAM Road Damage Detection System."""
 
+import os
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 MODEL_PATH = BASE_DIR / "models" / "best_baseline.pt"
-DATA_DIR = BASE_DIR / "data"
+DATA_DIR = Path(os.getenv("BERAM_DATA_DIR", str(BASE_DIR / "data")))
 UPLOADS_DIR = DATA_DIR / "uploads"
 FRONTEND_DIR = BASE_DIR / "frontend"
 DATABASE_PATH = DATA_DIR / "beram.db"
-DATABASE_URL = f"sqlite:///{DATABASE_PATH.as_posix()}"
+DATABASE_URL = os.getenv("DATABASE_URL", f"sqlite:///{DATABASE_PATH.as_posix()}")
 
 DEFAULT_CONF_THRESHOLD = 0.25
 DEFAULT_IOU_THRESHOLD = 0.45
